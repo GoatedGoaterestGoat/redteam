@@ -140,7 +140,7 @@ class StartAuditScreen(FieldScreen):
 
         target_agent = self._targets[initial_target][2]
         default_days = str(self._settings.get("default_days", 40))
-        default_focus = str(self._settings.get("default_focus") or "engine work and local lm work")
+        default_focus = str(self._settings.get("default_focus") or "")
 
         items = [
             Field("target", ("target",), "Target agent", "choice", options=tuple(target_options), initial=initial_target),
@@ -152,7 +152,7 @@ class StartAuditScreen(FieldScreen):
             Field("effort", ("effort",), "Effort", "text", placeholder="default",
                   initial=str(self._settings.get("default_effort") or "")),
             Field("days", ("days",), "Lookback (days)", "int", placeholder="40", initial=default_days),
-            Field("focus", ("focus",), "Focus", "text", placeholder="engine work and local lm work",
+            Field("focus", ("focus",), "Focus", "text", placeholder="(optional, e.g. auth or runtime)",
                   initial=default_focus),
         ]
 
@@ -189,8 +189,13 @@ class StartAuditScreen(FieldScreen):
             focus = self.widgets["focus"].value.strip() if "focus" in self.widgets else ""
             session = agent.session()
             workspace = str(session.workspace) if getattr(session, "workspace", None) else ""
+            top = store.top_universe_path(self.root)
+            subverse_name = str(self._settings.get("subverse") or "redteam")
+            audit_path = top / "subverses" / subverse_name
+            audit_settings = plugin.read_settings(audit_path) if audit_path.is_dir() else self._settings
+            template = store.load_prompt_template(audit_path if audit_path.is_dir() else None, self.root, audit_settings)
             rendered = store.render_prompt(
-                str(self._settings.get("prompt_template") or store.DEFAULT_PROMPT),
+                template,
                 agent=agent.name,
                 focus=focus,
                 days=days,
@@ -388,7 +393,7 @@ class AssignTargetScreen(FieldScreen):
             Field("target", ("target",), "Target agent", "choice", options=tuple(options), initial=initial_target),
             Field("days", ("days",), "Lookback (days)", "int", placeholder="40",
                   initial=str(existing.get("days") or self._settings.get("default_days", 40))),
-            Field("focus", ("focus",), "Focus", "text", placeholder="engine work and local lm work",
+            Field("focus", ("focus",), "Focus", "text", placeholder="(optional)",
                   initial=str(existing.get("focus") or self._settings.get("default_focus") or "")),
             Field("verdict", ("verdict",), "Verdict", "choice",
                   options=tuple((v, v) for v in store.VERDICTS),

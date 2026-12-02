@@ -72,8 +72,8 @@ class RedteamCliAndApiTests(PluginTestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("no longer in this universe tree", problems[0])
 
-    def test_start_audit_auto_creates_subverse_and_renders_prompt(self):
-        """`mv2 redteam start` auto-creates subverses/redteam, renders the default prompt, spawns and assigns."""
+    def test_start_audit_auto_creates_subverse_and_renders_template_prompt(self):
+        """`mv2 redteam start` auto-creates subverses/redteam, loads prompts/default.md from the template, spawns and assigns."""
         self.agent("local-lm-worker", harness="claude")
         spawn_calls = []
 
@@ -91,17 +91,49 @@ class RedteamCliAndApiTests(PluginTestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(len(spawn_calls), 1)
         call = spawn_calls[0]
-        self.assertEqual(call["universe"].resolve(), (self.root / "subverses" / "redteam").resolve())
+        rt_sub = (self.root / "subverses" / "redteam").resolve()
+        self.assertEqual(call["universe"].resolve(), rt_sub)
         self.assertEqual(call["name"], "redteam-local-lm-worker")
         self.assertEqual(call["harness"], "agy")
-        self.assertIn("Do an audit of opus usage on local-lm-worker", call["task"])
-        self.assertIn("engine work and local lm work", call["task"])
-        self.assertIn("past 40 days", call["task"])
+        self.assertIn("Audit local-lm-worker's recent work over the past 40 days.", call["task"])
+        self.assertIn("Be thorough and don't sugarcoat.", call["task"])
         self.assertIn("redteam context", call["task"])
 
+        # Editing prompts/default.md inside the subverse immediately takes effect on the next audit.
+        (rt_sub / "prompts" / "default.md").write_text(
+            "Custom template audit for {agent} ({days}d){focus_clause}.", encoding="utf-8",
+        )
         with mock.patch.object(api.Universe, "spawn", fake_spawn):
-            text2 = self._run_text(self.root, "start", "local-lm-worker")
+            text2 = self._run_text(self.root, "start", "local-lm-worker", "--focus", "caching")
         self.assertIn("Started red-team agent redteam-local-lm-worker-2", text2)
+        self.assertIn("Custom template audit for local-lm-worker (40d) in regard to caching.", spawn_calls[1]["task"])
+
+    def test_agent_can_launch_self_audit(self):
+        """An agent running `mv2 redteam start --self` (or bare `start`) auto-creates the redteam subverse and audits itself."""
+        import os
+        worker_dir = self.agent("main-worker", harness="claude")
+        spawn_calls = []
+
+        def fake_spawn(self_uni, name, *, harness="codex", task=None, model=None, effort=None, wait=False):
+            spawn_calls.append({"universe": self_uni.path, "name": name, "harness": harness, "task": task})
+            created = self.agent(name, harness=harness, root=self_uni.path)
+            return self_uni.agent(created.name)
+
+        agent_env = {"MV2_AGENT_ID": worker_dir.name, "MV2_UNIVERSE": str(self.root)}
+        with mock.patch.dict(os.environ, agent_env), mock.patch.object(api.Universe, "spawn", fake_spawn):
+            data = self._run_data(self.root, "start", "--self", "--days", "14")
+            data2 = self._run_data(self.root, "start")
+
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["target"]["agent_id"], worker_dir.name)
+        self.assertEqual(data["assignment"]["requested_by"]["agent_id"], worker_dir.name)
+        self.assertEqual(data["auditor"]["name"], "redteam-main-worker")
+        self.assertIn("Audit main-worker's recent work over the past 14 days.", spawn_calls[0]["task"])
+        self.assertIn("Requested by: main-worker", spawn_calls[0]["task"])
+        self.assertIn("send main-worker --delivery follow-up", spawn_calls[0]["task"])
+        # Bare `mv2 redteam start` without target also defaults to self inside an agent session.
+        self.assertEqual(data2["target"]["agent_id"], worker_dir.name)
+        self.assertEqual(data2["auditor"]["name"], "redteam-main-worker-2")
 
     def test_context_and_trace_read_target_claude_transcript(self):
         """`mv2 redteam context` and `trace` pull target metadata and native Claude transcript turns."""
@@ -229,8 +261,8 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             screen = await d.run_action("redteam: Start audit")
             await d.until(lambda: getattr(screen, "_loaded", False), "Start audit screen to populate")
             prompt_area = screen.query_one("#rt-prompt")
-            self.assertIn("Do an audit of opus usage on opus-engine", prompt_area.text)
-            self.assertIn("engine work and local lm work", prompt_area.text)
+            self.assertIn("Audit opus-engine's recent work over the past 40 days.", prompt_area.text)
+            self.assertIn("Be thorough and don't sugarcoat.", prompt_area.text)
 
             def fake_spawn(self_uni, name, *, harness="codex", task=None, model=None, effort=None, wait=False):
                 created = self.agent(name, harness=harness, root=self_uni.path)

@@ -6,6 +6,7 @@
   "default_model": "",
   "default_effort": "",
   "default_days": 40,
-  "default_focus": "engine work and local lm work",
-  "prompt_template": "Do an audit of opus usage on {agent} in regard to {focus} where opus has put up unnecessary guardrails, arbitrary blocks, and nonsense over the past {days} days. Be thorough and don't sugarcoat."
+  "default_focus": "",
+  "prompt_file": "prompts/default.md",
+  "prompt_template": ""
 }

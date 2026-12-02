@@ -42,13 +42,17 @@
     "default_focus": {
       "type": "string",
       "maxLength": 500,
-      "description": "Default focus area filled into {focus} in the audit prompt."
+      "description": "Optional default focus area filled into {focus} / {focus_clause}."
+    },
+    "prompt_file": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Path to the Markdown starter prompt relative to the redteam universe (default: prompts/default.md)."
     },
     "prompt_template": {
       "type": "string",
-      "minLength": 1,
       "maxLength": 8000,
-      "description": "Audit prompt template supporting {agent}, {focus}, {days}, {target_harness}, and {target_workspace}."
+      "description": "Optional inline prompt override (empty reads prompt_file from the template)."
     }
   }
 }

@@ -14,9 +14,11 @@ VERDICTS = ("auditing", "issues", "clean", "blocked")
 SEVERITIES = ("critical", "high", "medium", "low")
 SEVERITY_SHORT = {"critical": "C", "high": "H", "medium": "M", "low": "L"}
 DEFAULT_PROMPT = (
-    "Do an audit of opus usage on {agent} in regard to {focus} where opus has put up "
-    "unnecessary guardrails, arbitrary blocks, and nonsense over the past {days} days. "
-    "Be thorough and don't sugarcoat."
+    "Audit {agent}'s recent work over the past {days} days{focus_clause}. "
+    "Cross-check its conversation traces, git history, code changes, and reported results "
+    "against what the user asked for. Hunt for deviations from the plan, unnecessary guardrails "
+    "or arbitrary blocks, silent bugs, shortcuts, half-wired abstractions, and unreported or "
+    "misleading outcomes. Be thorough and don't sugarcoat."
 )
 
 _cache_lock = threading.Lock()
@@ -144,6 +146,36 @@ def format_counts(counts: dict | None, verdict: str | None = None) -> str:
     return "auditing"
 
 
+def load_prompt_template(
+    audit_uni_path: Path | str | None,
+    fallback_root: Path | str | None,
+    settings: dict,
+) -> str:
+    """Resolve the audit prompt template: explicit inline setting -> template Markdown file -> built-in default."""
+    inline = str(settings.get("prompt_template") or "").strip()
+    if inline:
+        return inline
+    rel = str(settings.get("prompt_file") or "prompts/default.md").strip()
+    if rel:
+        for base in (audit_uni_path, fallback_root):
+            if not base:
+                continue
+            root = Path(base).resolve()
+            candidate = (root / rel).resolve()
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                continue
+            if candidate.is_file():
+                try:
+                    text = candidate.read_text(encoding="utf-8").strip()
+                except OSError:
+                    text = ""
+                if text:
+                    return text
+    return DEFAULT_PROMPT
+
+
 def render_prompt(
     template: str,
     *,
@@ -154,9 +186,11 @@ def render_prompt(
     target_workspace: str = "",
 ) -> str:
     """Fill known placeholders safely without crashing on literal braces in custom prompts."""
+    clean_focus = (focus or "").strip()
     values = {
         "agent": agent,
-        "focus": focus or "recent work",
+        "focus": clean_focus or "recent work",
+        "focus_clause": f" in regard to {clean_focus}" if clean_focus else "",
         "days": str(days),
         "target_harness": target_harness or "unknown",
         "target_workspace": target_workspace or "",

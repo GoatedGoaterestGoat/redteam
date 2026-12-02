@@ -30,7 +30,7 @@ mv2 plugins enable redteam
   - **redteam: Start audit:** pick a target agent (pre-selected from the current row), configure harness/model/effort/lookback/focus, edit the rendered prompt, auto-create `subverses/redteam` if needed, and launch the auditor.
   - **redteam: Assign target:** bind or update an existing agent's audit assignment.
 - **CLI (`mv2 redteam`):**
-  - `mv2 redteam start TARGET` — spawn a red-team auditor targeting `TARGET`.
+  - `mv2 redteam start [TARGET | --self]` — spawn a red-team auditor targeting `TARGET` (or the current agent when run from inside an agent session), auto-creating `subverses/redteam` from the `redteam` template if needed and rendering `prompts/default.md`.
   - `mv2 redteam assign --target TARGET [--agent AUDITOR]` — bind an existing agent to `TARGET`.
   - `mv2 redteam context [TARGET]` — summarize target metadata, harness home, workspace git commits/status, inbox history, and transcript status.
   - `mv2 redteam trace [TARGET] [--turns N] [--all-generations] [--include-tools] [--search PATTERN]` — read target transcripts across Claude, Codex, and Antigravity CLI via `mv2`'s native transcript API.

@@ -23,8 +23,9 @@ def read_settings(root: Path | str) -> dict:
         "default_model": "",
         "default_effort": "",
         "default_days": 40,
-        "default_focus": "engine work and local lm work",
-        "prompt_template": store.DEFAULT_PROMPT,
+        "default_focus": "",
+        "prompt_file": "prompts/default.md",
+        "prompt_template": "",
     }
     if mv is None:
         return base
@@ -193,6 +194,7 @@ def build_task_prompt(
     focus: str,
     days: int,
     report_relpath: str,
+    requested_by: dict | None = None,
 ) -> str:
     """Wrap the user's audit prompt with exact target pointers and mv2 redteam commands."""
     lines = [
@@ -205,20 +207,32 @@ def build_task_prompt(
         f"- Target workspace: {target_workspace or '(not recorded)'}",
         f"- Lookback window: {days} days · Focus: {focus or 'general'}",
         f"- Report path (relative to $MV2_UNIVERSE): {report_relpath}",
+    ]
+    if requested_by:
+        lines.append(
+            f"- Requested by: {requested_by['name']} ({requested_by['universe']})"
+        )
+    lines.extend([
         "",
         'Start by running `"$MV2_CLI" redteam context` and `"$MV2_CLI" redteam trace --all-generations --turns 50`.',
         'Load the full audit procedure with `"$MV2_CLI" command audit`.',
         f'Write your report to `$MV2_UNIVERSE/{report_relpath}`, record findings with '
         f'`"$MV2_CLI" redteam record --verdict issues|clean --report {report_relpath} --add-finding severity:title --evidence ...`, '
         'and finish with `"$MV2_CLI" report --phase done --summary \'...\'`.',
-    ]
+    ])
+    if requested_by:
+        lines.append(
+            f'When finished, also send your summary to the requesting agent: '
+            f'`"$MV2_CLI" -u {requested_by["universe"]} send {requested_by["name"]} --delivery follow-up --text \'...\'`.'
+        )
     return "\n".join(lines)
 
 
 def start_audit(
     root: Path | str,
     *,
-    target_ref: str,
+    target_ref: str | None = None,
+    self_audit: bool = False,
     target_universe: str | None = None,
     name: str | None = None,
     subverse: str | None = None,
@@ -232,7 +246,30 @@ def start_audit(
 ) -> dict:
     """Create (if needed) the red-team subverse, spawn an auditor, and record its assignment."""
     settings = read_settings(root)
-    target_uni, target = resolve_target(root, target_ref, target_universe=target_universe)
+    requester = None
+    try:
+        requester = mv.current_agent()
+    except api.Error:
+        requester = None
+    requested_by = (
+        {
+            "agent_id": requester.id,
+            "name": requester.name,
+            "universe": str(requester.universe),
+        }
+        if requester is not None
+        else None
+    )
+
+    if self_audit or not (target_ref and target_ref.strip()):
+        if requester is None:
+            raise api.Error(
+                "Specify a TARGET agent name or ID (or pass --self from inside an agent session)."
+            )
+        target_uni, target = mv.universe(requester.universe), requester
+    else:
+        target_uni, target = resolve_target(root, target_ref, target_universe=target_universe)
+
     target_session = target.session()
     target_workspace = str(target_session.workspace) if getattr(target_session, "workspace", None) else None
 
@@ -252,11 +289,12 @@ def start_audit(
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     report_relpath = f"artifacts/audits/{store.slugify(target.name)}-{stamp}.md"
 
+    prompt_template = store.load_prompt_template(audit_uni.path, root, audit_settings)
     base_prompt = (
         prompt.strip()
         if prompt and prompt.strip()
         else store.render_prompt(
-            str(audit_settings.get("prompt_template") or store.DEFAULT_PROMPT),
+            prompt_template,
             agent=target.name,
             focus=effective_focus,
             days=effective_days,
@@ -271,6 +309,7 @@ def start_audit(
         focus=effective_focus,
         days=effective_days,
         report_relpath=report_relpath,
+        requested_by=requested_by,
     )
 
     auditor = audit_uni.spawn(
@@ -294,6 +333,7 @@ def start_audit(
                 "harness": target.harness,
                 "workspace": target_workspace,
             },
+            **({"requested_by": requested_by} if requested_by else {}),
             "focus": effective_focus,
             "days": effective_days,
             "verdict": "auditing",
@@ -703,17 +743,18 @@ def doctor_check(universe: api.Universe) -> list[str]:
 def configure_cli(parser):
     sub = parser.add_subparsers(dest="redteam_action", required=True)
 
-    p_start = sub.add_parser("start", help="Spawn a red-team auditor targeting an agent")
-    p_start.add_argument("target", help="Target agent name or ID (searched across this universe tree)")
+    p_start = sub.add_parser("start", help="Spawn a red-team auditor targeting an agent (or --self)")
+    p_start.add_argument("target", nargs="?", help="Target agent name or ID (defaults to current agent inside an agent session)")
+    p_start.add_argument("--self", dest="self_audit", action="store_true", help="Audit the current agent (inside an agent session)")
     p_start.add_argument("--target-universe", help="Universe path holding the target agent")
     p_start.add_argument("--name", help="Name for the new red-team agent (default: redteam-<target>)")
     p_start.add_argument("--subverse", help="Subverse to spawn in (default from settings; '.' for current universe)")
     p_start.add_argument("--harness", help="Harness for the auditor (default from settings)")
     p_start.add_argument("--model", help="Model override for the auditor")
     p_start.add_argument("--effort", help="Effort override for the auditor")
-    p_start.add_argument("--focus", help="Audit focus area filled into {focus}")
+    p_start.add_argument("--focus", help="Optional audit focus area filled into {focus} / {focus_clause}")
     p_start.add_argument("--days", type=int, help="Lookback window in days (default: 40)")
-    p_start.add_argument("--prompt", help="Custom audit prompt overriding the template")
+    p_start.add_argument("--prompt", help="Custom audit prompt overriding prompts/default.md")
     p_start.add_argument("--prompt-file", help="Read custom audit prompt from a file")
     p_start.add_argument("--wait", action="store_true", help="Wait until the auditor starts before returning")
     p_start.add_argument("--json", action="store_true", help="Print JSON output")
@@ -771,7 +812,8 @@ def run_cli(root, **options):
             prompt_text = Path(options["prompt_file"]).read_text(encoding="utf-8")
         return start_audit(
             root,
-            target_ref=options["target"],
+            target_ref=options.get("target"),
+            self_audit=bool(options.get("self_audit")),
             target_universe=options.get("target_universe"),
             name=options.get("name"),
             subverse=options.get("subverse"),
@@ -890,7 +932,7 @@ def register(plugin):
     mv = plugin
 
     mv.cli.command("redteam", configure_cli, run_cli, cli_run=cli_run_text, effect="act")
-    mv.bootstrap.line('Red-team tools: run "$MV2_CLI" redteam --help (context, trace, assign, record).')
+    mv.bootstrap.line('Red-team audits: run "$MV2_CLI" redteam start --self (or TARGET) to spawn an auditor, or "$MV2_CLI" redteam --help.')
     mv.doctor.check(doctor_check)
 
     mv.dashboard.column("auditing", "Auditing", 18, col_auditing, compact=True, group=col_auditing_group)
@@ -914,9 +956,11 @@ def register(plugin):
                       help="Optional effort override for spawned auditors."),
             api.Field("default_days", "Lookback (days)", "int", placeholder="40",
                       help="Default audit lookback window in days."),
-            api.Field("default_focus", "Default focus", "text", placeholder="engine work and local lm work",
-                      help="Default scope filled into {focus} in the prompt."),
-            api.Field("prompt_template", "Prompt template", "text", placeholder=store.DEFAULT_PROMPT,
-                      help="Supports {agent}, {focus}, {days}, {target_harness}, {target_workspace}."),
+            api.Field("default_focus", "Default focus", "text", placeholder="(optional)",
+                      help="Optional scope filled into {focus} / {focus_clause}."),
+            api.Field("prompt_file", "Prompt file", "text", placeholder="prompts/default.md",
+                      help="Markdown prompt path relative to the redteam subverse."),
+            api.Field("prompt_template", "Prompt override", "text", placeholder="(uses prompt_file)",
+                      help="Optional inline override; supports {agent}, {focus}, {focus_clause}, {days}."),
         ]
     )
