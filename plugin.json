@@ -8,6 +8,7 @@
   "default": "off",
   "extends": [
     "cli",
+    "catalog",
     "bootstrap",
     "doctor",
     "dashboard.column",

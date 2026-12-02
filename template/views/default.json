@@ -1,0 +1,6 @@
+{
+  "title": "Red Team",
+  "accent": "#f38ba8",
+  "columns": ["name", "unread", "status", "model", "redteam:auditing", "redteam:findings", "phase", "blocked_on", "summary"],
+  "description": "Red-team auditors reviewing main agents' code, traces and decisions."
+}

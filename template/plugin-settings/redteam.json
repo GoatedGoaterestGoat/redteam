@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "subverse": "redteam",
+  "template": "redteam",
+  "default_harness": "agy",
+  "default_model": "",
+  "default_effort": "",
+  "default_days": 40,
+  "default_focus": "",
+  "prompt_file": "prompts/default.md",
+  "prompt_template": ""
+}

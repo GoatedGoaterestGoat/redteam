@@ -19,4 +19,13 @@ package-dir = {"mv2_redteam" = "."}
 packages = ["mv2_redteam"]
 
 [tool.setuptools.package-data]
-mv2_redteam = ["plugin.json", "settings.schema.json", "settings.defaults.json"]
+mv2_redteam = [
+  "plugin.json",
+  "settings.schema.json",
+  "settings.defaults.json",
+  "skills/**/*",
+  "commands/**/*",
+  "workflows/**/*",
+  "template/**/*",
+  "template/**/.gitignore",
+]

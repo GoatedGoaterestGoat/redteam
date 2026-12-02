@@ -9,7 +9,7 @@ From an `mv2` checkout:
 ```sh
 mv2 plugins install redteam
 mv2 plugins enable redteam
-mv2 subverse redteam --template redteam
+mv2 redteam init
 ```
 
 Or install directly from GitHub:
@@ -17,7 +17,10 @@ Or install directly from GitHub:
 ```sh
 mv2 plugins install https://github.com/GoatedGoaterestGoat/redteam.git
 mv2 plugins enable redteam
+mv2 redteam init
 ```
+
+The plugin ships its own subverse template in `template/` (copied into `subverses/redteam/` by `mv2 redteam init` or automatically on your first `mv2 redteam start`) and exposes `skills/redteam`, `commands/redteam-self`, and `workflows/audit` through `mv2 catalog`.
 
 ## What it adds
 

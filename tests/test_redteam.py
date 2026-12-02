@@ -12,6 +12,7 @@ from multiverse.store import read, write
 from multiverse.universe import templates
 
 REDTEAM_DIR = Path(__file__).resolve().parents[1]
+REDTEAM_TEMPLATE = str(REDTEAM_DIR / "template")
 
 
 class RedteamCliAndApiTests(PluginTestCase):
@@ -32,10 +33,37 @@ class RedteamCliAndApiTests(PluginTestCase):
         cmd, parsed = self._parse(root, *args)
         return cmd.cli_run(root, **parsed)
 
+    def test_init_subverse_and_plugin_catalog_entries(self):
+        """`mv2 redteam init` installs the plugin's own template/, and `catalog` exposes redteam skill/command/workflow."""
+        from multiverse.universe import catalog
+
+        data = self._run_data(self.root, "init")
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["created"])
+        rt_sub = Path(data["universe"])
+        self.assertTrue((rt_sub / "prompts" / "default.md").is_file())
+        self.assertEqual(read(rt_sub / "views" / "default.json")["accent"], "#f38ba8")
+        # Bootstrap stays short within mv2's word budget.
+        prompt = catalog.bootstrap(rt_sub, {"id": "test", "name": "test", "universe_id": "test"})
+        self.assertLess(len(prompt.split()), 260)
+
+        # Calling init again is idempotent.
+        again = self._run_data(self.root, "init")
+        self.assertTrue(again["ok"])
+        self.assertFalse(again["created"])
+
+        # Plugin catalog gives agents in the root universe the redteam skill, self-audit command, and audit workflow.
+        names = {(e["kind"], e["name"]) for e in catalog.catalog(self.root)}
+        self.assertIn(("skills", "redteam"), names)
+        self.assertIn(("commands", "redteam-self"), names)
+        self.assertIn(("workflows", "audit"), names)
+        self.assertIn("redteam start --self", catalog.command(self.root, "redteam-self"))
+        self.assertIn("redteam start --self", catalog.command(self.root, "redteam"))
+
     def test_assign_record_list_and_doctor(self):
         """Assigning a target, recording findings/verdict/report, listing audits and doctor checks."""
         main_dir = self.agent("opus-engine", harness="claude")
-        rt_sub = templates.create(self.root / "subverses" / "redteam", "redteam", "redteam", self.work)
+        rt_sub = templates.create(self.root / "subverses" / "redteam", "redteam", REDTEAM_TEMPLATE, self.work)
         auditor_dir = self.agent("redteam-opus", harness="agy", root=rt_sub)
 
         assign_data = self._run_data(
@@ -177,7 +205,7 @@ class RedteamCliAndApiTests(PluginTestCase):
     def test_cross_universe_access_denied_message_is_clear(self):
         """When redteam is off in the parent universe, resolving a parent agent explains how to enable it."""
         self.agent("hidden-worker", harness="claude")
-        rt_sub = templates.create(self.root / "subverses" / "redteam", "redteam", "redteam", self.work)
+        rt_sub = templates.create(self.root / "subverses" / "redteam", "redteam", REDTEAM_TEMPLATE, self.work)
         plugins.set_enabled(self.root, "redteam", False)
         with self.assertRaises(api.Error) as raised:
             self._run_data(rt_sub, "context", "hidden-worker")
@@ -190,7 +218,7 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_columns_inspector_portal_and_screens(self):
         """The dashboard shows Auditing & Findings columns, inspector lines, Audit Board panel, and launcher modal."""
         self.agent("opus-engine", harness="claude")
-        rt_sub = templates.create(self.root / "subverses" / "redteam", "redteam", "redteam", self.work)
+        rt_sub = templates.create(self.root / "subverses" / "redteam", "redteam", REDTEAM_TEMPLATE, self.work)
         auditor_dir = self.agent("redteam-opus", harness="agy", root=rt_sub)
 
         view_path = self.root / "views" / "default.json"

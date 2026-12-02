@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "name": "redteam",
+  "workspace": "..",
+  "description": "Red-team auditors that review other agents' work, traces and code without sugarcoating."
+}

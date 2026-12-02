@@ -162,7 +162,16 @@ def next_auditor_name(audit_uni, target_name: str, requested: str | None = None)
     return f"{base}-{idx}"
 
 
-def resolve_audit_universe(root: Path | str, subverse_name: str | None, template_name: str):
+def template_source(template_setting: str | None) -> str:
+    """Resolve the template for subverses/redteam: the plugin's own template/ by default, or an explicit path/name."""
+    raw = (template_setting or "").strip()
+    bundled = Path(mv.directory) / "template"
+    if (not raw or raw == "redteam") and (bundled / "universe.json").is_file():
+        return str(bundled)
+    return raw or str(bundled)
+
+
+def resolve_audit_universe(root: Path | str, subverse_name: str | None, template_name: str, *, workspace: str | None = None):
     """Find or create the subverse where red-team auditors live."""
     root_path = Path(root).resolve()
     if subverse_name in (".", "here"):
@@ -176,12 +185,13 @@ def resolve_audit_universe(root: Path | str, subverse_name: str | None, template
     if (candidate / "universe.json").is_file():
         return mv.universe(candidate)
     top_uni = mv.universe(top_path)
+    resolved_template = template_source(template_name)
     try:
-        return top_uni.subverse(wanted, template=template_name)
+        return top_uni.subverse(wanted, template=resolved_template, workspace=workspace)
     except api.AccessDenied:
         raise api.Error(
             f"redteam needs act access in {top_uni.name} to create subverse {wanted!r}: "
-            f"run `mv2 -u {top_uni.path} subverse {wanted} --template {template_name}` "
+            f"run `mv2 -u {top_uni.path} subverse {wanted} --template {resolved_template}` "
             f"or `mv2 -u {top_uni.path} plugins enable redteam --grant act`."
         ) from None
 
@@ -743,6 +753,12 @@ def doctor_check(universe: api.Universe) -> list[str]:
 def configure_cli(parser):
     sub = parser.add_subparsers(dest="redteam_action", required=True)
 
+    p_init = sub.add_parser("init", help="Create the redteam subverse from this plugin's template")
+    p_init.add_argument("--subverse", help="Subverse name (default from settings: redteam)")
+    p_init.add_argument("--template", help="Override template path or name (default: this plugin's template/)")
+    p_init.add_argument("--workspace", help="Optional workspace directory for the redteam subverse")
+    p_init.add_argument("--json", action="store_true", help="Print JSON output")
+
     p_start = sub.add_parser("start", help="Spawn a red-team auditor targeting an agent (or --self)")
     p_start.add_argument("target", nargs="?", help="Target agent name or ID (defaults to current agent inside an agent session)")
     p_start.add_argument("--self", dest="self_audit", action="store_true", help="Audit the current agent (inside an agent session)")
@@ -806,6 +822,23 @@ def configure_cli(parser):
 
 def run_cli(root, **options):
     action = options.get("redteam_action")
+    if action == "init":
+        settings = read_settings(root)
+        wanted = options.get("subverse") or settings.get("subverse", "redteam")
+        top_path = store.top_universe_path(root)
+        existed = (top_path / "subverses" / wanted / "universe.json").is_file()
+        audit_uni = resolve_audit_universe(
+            root,
+            wanted,
+            options.get("template") or str(settings.get("template") or "redteam"),
+            workspace=options.get("workspace"),
+        )
+        return {
+            "ok": True,
+            "created": not existed,
+            "name": audit_uni.name,
+            "universe": str(audit_uni.path),
+        }
     if action == "start":
         prompt_text = options.get("prompt")
         if options.get("prompt_file"):
@@ -889,6 +922,9 @@ def cli_run_text(root, **options):
     if options.get("json"):
         return result
     action = options.get("redteam_action")
+    if action == "init":
+        verb = "Created" if result.get("created") else "Red-team subverse already exists:"
+        return f"{verb} {result['name']} in {result['universe']}."
     if action == "start":
         aud = result["auditor"]
         tgt = result["target"]
