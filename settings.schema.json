@@ -1,0 +1,54 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "subverse": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Subverse where red-team auditors are spawned."
+    },
+    "template": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Template used when auto-creating the red-team subverse."
+    },
+    "default_harness": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Default harness for newly spawned red-team agents."
+    },
+    "default_model": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "Optional default model override for red-team agents (empty uses harness default)."
+    },
+    "default_effort": {
+      "type": "string",
+      "maxLength": 32,
+      "description": "Optional default effort level for red-team agents (empty uses harness default)."
+    },
+    "default_days": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3650,
+      "description": "Default lookback window in days."
+    },
+    "default_focus": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "Default focus area filled into {focus} in the audit prompt."
+    },
+    "prompt_template": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8000,
+      "description": "Audit prompt template supporting {agent}, {focus}, {days}, {target_harness}, and {target_workspace}."
+    }
+  }
+}

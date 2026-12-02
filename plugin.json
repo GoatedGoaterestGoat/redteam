@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "name": "redteam",
+  "version": "0.1.0",
+  "description": "Red-team and audit workflows: track which agent each auditor reviews, inspect target traces, and surface findings in the dashboard",
+  "api": "1.23",
+  "module": "plugin",
+  "default": "off",
+  "extends": [
+    "cli",
+    "bootstrap",
+    "doctor",
+    "dashboard.column",
+    "dashboard.inspector",
+    "dashboard.panel",
+    "dashboard.screen",
+    "dashboard.settings"
+  ],
+  "access": {
+    "request": "act",
+    "minimum": "observe",
+    "why": "Read target agent transcripts and records, spawn red-team auditors in a subverse, and record audit assignments and findings."
+  },
+  "permissions": [
+    "agents.read",
+    "agents.control",
+    "messages.read",
+    "messages.send",
+    "transcripts.read",
+    "universe.write",
+    "process.spawn"
+  ],
+  "commands": {
+    "redteam": "Start, assign, inspect traces for, and record findings for red-team audits"
+  },
+  "settings": {
+    "version": 1,
+    "schema": "settings.schema.json",
+    "defaults": "settings.defaults.json"
+  }
+}

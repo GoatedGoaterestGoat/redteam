@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mv2-redteam"
+version = "0.1.0"
+description = "Red-team and audit plugin for Multiverse 2.0 (mv2): track which agent each auditor reviews, inspect target traces, and surface findings in the dashboard"
+readme = "README.md"
+requires-python = ">=3.11"
+# Needs mv2 with plugin API 1.23 or later. mv2 is not declared, so installing this never replaces the mv2 you run.
+
+# mv2 finds the plugin through this entry point: a package whose directory holds plugin.json (located, not imported).
+[project.entry-points."multiverse.plugins"]
+redteam = "mv2_redteam"
+
+[tool.setuptools]
+package-dir = {"mv2_redteam" = "."}
+packages = ["mv2_redteam"]
+
+[tool.setuptools.package-data]
+mv2_redteam = ["plugin.json", "settings.schema.json", "settings.defaults.json"]
