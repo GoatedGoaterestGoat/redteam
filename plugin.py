@@ -671,7 +671,7 @@ def render_board(context: api.PanelContext):
     if not assigned:
         return api.Markdown(
             "No red-team audits assigned here yet.\n\n"
-            "Press `Ctrl-p` and choose **redteam: Start audit** (or run `mv2 redteam start TARGET`) "
+            "Press `Ctrl-p` and choose **redteam: Start audit** (or run `mv2 redteam-start TARGET`) "
             "to launch an auditor against any agent."
         )
 
