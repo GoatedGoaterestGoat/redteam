@@ -20,19 +20,20 @@
   "access": {
     "request": "act",
     "minimum": "observe",
-    "why": "Read target agent transcripts and records, spawn red-team auditors in a subverse, and record audit assignments and findings."
+    "why": "Reading target agents and transcripts needs observe; creating the redteam subverse and spawning auditors need act."
   },
   "permissions": [
     "agents.read",
     "agents.control",
     "messages.read",
-    "messages.send",
     "transcripts.read",
     "universe.write",
     "process.spawn"
   ],
   "commands": {
-    "redteam": "Start, assign, inspect traces for, and record findings for red-team audits"
+    "redteam": "Inspect target context/traces, list audits, assign targets, and record findings (works at observe access)",
+    "redteam-start": "Spawn a red-team auditor targeting an agent or --self (requires act access)",
+    "redteam-init": "Create the redteam subverse inheriting parent harnesses with redteam overlay (requires act access)"
   },
   "settings": {
     "version": 1,

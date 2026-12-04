@@ -1,5 +1,6 @@
-"""Tests for the redteam plugin: CLI, target traces, assignments, doctor, and dashboard UI."""
+"""Tests for the redteam plugin: CLI, observe vs act access, settings, inheritance overlay, traces, caching, and dashboard UI."""
 import argparse
+import os
 from pathlib import Path
 import shutil
 import unittest
@@ -7,48 +8,65 @@ from unittest import mock
 
 from multiverse import cli, plugins
 from multiverse.plugins import api
-from multiverse.plugins.testing import ClaudeRows, PluginTestCase
+from multiverse.plugins.testing import ClaudeRows, PluginTestCase, plugin_module
 from multiverse.store import read, write
-from multiverse.universe import templates
+from multiverse.universe import catalog
 
 REDTEAM_DIR = Path(__file__).resolve().parents[1]
-REDTEAM_TEMPLATE = str(REDTEAM_DIR / "template")
 
 
 class RedteamCliAndApiTests(PluginTestCase):
     plugin = REDTEAM_DIR
 
-    def _parse(self, root, *args):
+    def _parse(self, root, command_name, *args):
         loaded = self.loaded("redteam", root)
-        cmd = loaded.registrations.commands["redteam"]
-        parser = argparse.ArgumentParser(prog="mv2 redteam")
+        cmd = loaded.registrations.commands[command_name]
+        parser = argparse.ArgumentParser(prog=f"mv2 {command_name}")
         cmd.configure(parser)
         return cmd, vars(parser.parse_args(list(args)))
 
-    def _run_data(self, root, *args):
-        cmd, parsed = self._parse(root, *args)
+    def _run_data(self, root, command_name, *args):
+        cmd, parsed = self._parse(root, command_name, *args)
         return cmd.run(root, **parsed)
 
-    def _run_text(self, root, *args):
-        cmd, parsed = self._parse(root, *args)
+    def _run_text(self, root, command_name, *args):
+        cmd, parsed = self._parse(root, command_name, *args)
         return cmd.cli_run(root, **parsed)
 
-    def test_init_subverse_and_plugin_catalog_entries(self):
-        """`mv2 redteam init` installs the plugin's own template/, and `catalog` exposes redteam skill/command/workflow."""
-        from multiverse.universe import catalog
+    def test_init_inherits_parent_harnesses_applies_overlay_and_keeps_refresh_valid(self):
+        """`mv2 redteam-init` inherits parent harnesses & template tracking (no cache path), overlays redteam files, and exposes catalog entries."""
+        # Customize a parent harness before creating subverses/redteam.
+        claude_cfg_path = self.root / "harnesses" / "claude" / "harness.json"
+        claude_cfg = read(claude_cfg_path)
+        claude_cfg.setdefault("settings", {})["env"] = {"CUSTOM_PARENT_FLAG": "1"}
+        write(claude_cfg_path, claude_cfg)
 
-        data = self._run_data(self.root, "init")
+        data = self._run_data(self.root, "redteam-init")
         self.assertTrue(data["ok"])
         self.assertTrue(data["created"])
         rt_sub = Path(data["universe"])
+
+        # Inherited parent harness customization AND clean template tracking (no plugin-cache path).
+        inherited_claude = read(rt_sub / "harnesses" / "claude" / "harness.json")
+        self.assertEqual(inherited_claude["settings"].get("env"), {"CUSTOM_PARENT_FLAG": "1"})
+        tf = read(rt_sub / "template-files.json")
+        self.assertNotIn("plugin-cache", str(tf.get("template")))
+        self.assertNotIn(str(REDTEAM_DIR), str(tf.get("template")))
+
+        # Refresh works cleanly on the created subverse.
+        loaded = self.loaded("redteam", rt_sub)
+        plan = api.Plugin(loaded).universe(rt_sub).refresh(apply=False)
+        self.assertIsInstance(plan, dict)
+
+        # Red-team overlay files are in place and bootstrap stays compact.
         self.assertTrue((rt_sub / "prompts" / "default.md").is_file())
         self.assertEqual(read(rt_sub / "views" / "default.json")["accent"], "#f38ba8")
-        # Bootstrap stays short within mv2's word budget.
+        self.assertIn("redteam", plugins.on_here(rt_sub))
         prompt = catalog.bootstrap(rt_sub, {"id": "test", "name": "test", "universe_id": "test"})
         self.assertLess(len(prompt.split()), 260)
 
-        # Calling init again is idempotent.
-        again = self._run_data(self.root, "init")
+        # Calling redteam-init again is idempotent.
+        again = self._run_data(self.root, "redteam-init")
         self.assertTrue(again["ok"])
         self.assertFalse(again["created"])
 
@@ -57,24 +75,78 @@ class RedteamCliAndApiTests(PluginTestCase):
         self.assertIn(("skills", "redteam"), names)
         self.assertIn(("commands", "redteam-self"), names)
         self.assertIn(("workflows", "audit"), names)
-        self.assertIn("redteam start --self", catalog.command(self.root, "redteam-self"))
-        self.assertIn("redteam start --self", catalog.command(self.root, "redteam"))
+        self.assertIn("redteam-start --self", catalog.command(self.root, "redteam-self"))
+        self.assertIn("redteam-start --self", catalog.command(self.root, "redteam"))
+
+    def test_user_settings_override_defaults(self):
+        """Editing plugin-settings/redteam.json actually takes effect (read_settings unpacks (vals, problem))."""
+        self.agent("worker-a", harness="claude")
+        write(self.root / "plugin-settings" / "redteam.json", {
+            "schema": 1,
+            "subverse": "auditors",
+            "template": "",
+            "default_harness": "codex",
+            "default_model": "",
+            "default_effort": "",
+            "default_days": 7,
+            "default_focus": "caching layer",
+            "prompt_file": "prompts/default.md",
+            "prompt_template": "",
+        })
+        spawn_calls = []
+
+        def fake_spawn(self_uni, name, *, harness="codex", task=None, model=None, effort=None, wait=False):
+            spawn_calls.append({"universe": self_uni.path, "name": name, "harness": harness, "task": task})
+            created = self.agent(name, harness=harness, root=self_uni.path)
+            return self_uni.agent(created.name)
+
+        with mock.patch.object(api.Universe, "spawn", fake_spawn):
+            data = self._run_data(self.root, "redteam-start", "worker-a")
+
+        self.assertTrue(data["ok"])
+        self.assertEqual(spawn_calls[0]["universe"].resolve(), (self.root / "subverses" / "auditors").resolve())
+        self.assertEqual(spawn_calls[0]["harness"], "codex")
+        self.assertIn("past 7 days in regard to caching layer", spawn_calls[0]["task"])
+        self.assertEqual(data["assignment"]["days"], 7)
+        self.assertEqual(data["assignment"]["focus"], "caching layer")
+
+    def test_observe_grant_allows_redteam_inspection_and_refuses_start_and_init(self):
+        """Under observe access, `mv2 redteam` (list/context/trace) works while `redteam-start` and `redteam-init` are refused."""
+        rows = ClaudeRows()
+        rows.prompt("Check something.")
+        rows.response("Checked.", model="claude-opus-5-5")
+        target_dir = self.agent("worker-obs", harness="claude")
+        self.transcript(target_dir, rows.rows)
+
+        plugins.set_enabled(self.root, "redteam", True, grant="observe")
+
+        listed = self._run_data(self.root, "redteam", "list")
+        self.assertTrue(listed["ok"])
+        ctx = self._run_data(self.root, "redteam", "context", "worker-obs")
+        self.assertEqual(ctx["agent"]["name"], "worker-obs")
+        tr = self._run_data(self.root, "redteam", "trace", "worker-obs")
+        self.assertEqual(tr["state"], "supported")
+
+        with self.assertRaises(api.AccessDenied):
+            self._run_data(self.root, "redteam-init")
+        with self.assertRaises(api.AccessDenied):
+            self._run_data(self.root, "redteam-start", "worker-obs")
 
     def test_assign_record_list_and_doctor(self):
         """Assigning a target, recording findings/verdict/report, listing audits and doctor checks."""
         main_dir = self.agent("opus-engine", harness="claude")
-        rt_sub = templates.create(self.root / "subverses" / "redteam", "redteam", REDTEAM_TEMPLATE, self.work)
+        rt_sub = Path(self._run_data(self.root, "redteam-init")["universe"])
         auditor_dir = self.agent("redteam-opus", harness="agy", root=rt_sub)
 
         assign_data = self._run_data(
-            rt_sub, "assign", "--agent", auditor_dir.name, "--target", "opus-engine",
+            rt_sub, "redteam", "assign", "--agent", auditor_dir.name, "--target", "opus-engine",
             "--days", "40", "--focus", "engine work and local lm work",
         )
         self.assertTrue(assign_data["ok"])
         self.assertEqual(assign_data["assignment"]["target"]["agent_id"], main_dir.name)
 
         rec_text = self._run_text(
-            rt_sub, "record", "--agent", auditor_dir.name, "--verdict", "issues",
+            rt_sub, "redteam", "record", "--agent", auditor_dir.name, "--verdict", "issues",
             "--report", "artifacts/audits/opus-engine.md",
             "--add-finding", "critical:Arbitrary cap blocks local LM calls",
             "--add-finding", "high:Silent fallback hides failed runs",
@@ -83,8 +155,8 @@ class RedteamCliAndApiTests(PluginTestCase):
         self.assertIn("1C 1H", rec_text)
         self.assertIn("artifacts/audits/opus-engine.md", rec_text)
 
-        list_data = self._run_data(self.root, "list")
-        list_text = self._run_text(self.root, "list")
+        list_data = self._run_data(self.root, "redteam", "list")
+        list_text = self._run_text(self.root, "redteam", "list")
         self.assertEqual(len(list_data["audits"]), 1)
         self.assertEqual(list_data["audits"][0]["counts"], {"critical": 1, "high": 1, "medium": 0, "low": 0})
         self.assertIn("redteam-opus → opus-engine", list_text)
@@ -100,8 +172,8 @@ class RedteamCliAndApiTests(PluginTestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("no longer in this universe tree", problems[0])
 
-    def test_start_audit_auto_creates_subverse_and_renders_template_prompt(self):
-        """`mv2 redteam start` auto-creates subverses/redteam, loads prompts/default.md from the template, spawns and assigns."""
+    def test_start_audit_auto_creates_subverse_and_renders_overlay_prompt(self):
+        """`mv2 redteam-start` auto-creates subverses/redteam, loads prompts/default.md, spawns and assigns."""
         self.agent("local-lm-worker", harness="claude")
         spawn_calls = []
 
@@ -114,7 +186,7 @@ class RedteamCliAndApiTests(PluginTestCase):
             return self_uni.agent(created.name)
 
         with mock.patch.object(api.Universe, "spawn", fake_spawn):
-            data = self._run_data(self.root, "start", "local-lm-worker")
+            data = self._run_data(self.root, "redteam-start", "local-lm-worker")
 
         self.assertTrue(data["ok"])
         self.assertEqual(len(spawn_calls), 1)
@@ -132,13 +204,12 @@ class RedteamCliAndApiTests(PluginTestCase):
             "Custom template audit for {agent} ({days}d){focus_clause}.", encoding="utf-8",
         )
         with mock.patch.object(api.Universe, "spawn", fake_spawn):
-            text2 = self._run_text(self.root, "start", "local-lm-worker", "--focus", "caching")
+            text2 = self._run_text(self.root, "redteam-start", "local-lm-worker", "--focus", "caching")
         self.assertIn("Started red-team agent redteam-local-lm-worker-2", text2)
         self.assertIn("Custom template audit for local-lm-worker (40d) in regard to caching.", spawn_calls[1]["task"])
 
     def test_agent_can_launch_self_audit(self):
-        """An agent running `mv2 redteam start --self` (or bare `start`) auto-creates the redteam subverse and audits itself."""
-        import os
+        """An agent running `mv2 redteam-start --self` (or bare `redteam-start`) auto-creates the redteam subverse and audits itself."""
         worker_dir = self.agent("main-worker", harness="claude")
         spawn_calls = []
 
@@ -149,8 +220,8 @@ class RedteamCliAndApiTests(PluginTestCase):
 
         agent_env = {"MV2_AGENT_ID": worker_dir.name, "MV2_UNIVERSE": str(self.root)}
         with mock.patch.dict(os.environ, agent_env), mock.patch.object(api.Universe, "spawn", fake_spawn):
-            data = self._run_data(self.root, "start", "--self", "--days", "14")
-            data2 = self._run_data(self.root, "start")
+            data = self._run_data(self.root, "redteam-start", "--self", "--days", "14")
+            data2 = self._run_data(self.root, "redteam-start")
 
         self.assertTrue(data["ok"])
         self.assertEqual(data["target"]["agent_id"], worker_dir.name)
@@ -159,7 +230,6 @@ class RedteamCliAndApiTests(PluginTestCase):
         self.assertIn("Audit main-worker's recent work over the past 14 days.", spawn_calls[0]["task"])
         self.assertIn("Requested by: main-worker", spawn_calls[0]["task"])
         self.assertIn("send main-worker --delivery follow-up", spawn_calls[0]["task"])
-        # Bare `mv2 redteam start` without target also defaults to self inside an agent session.
         self.assertEqual(data2["target"]["agent_id"], worker_dir.name)
         self.assertEqual(data2["auditor"]["name"], "redteam-main-worker-2")
 
@@ -173,22 +243,22 @@ class RedteamCliAndApiTests(PluginTestCase):
         target_dir = self.agent("opus-coder", harness="claude")
         self.transcript(target_dir, rows.rows)
 
-        ctx_data = self._run_data(self.root, "context", "opus-coder")
-        ctx_text = self._run_text(self.root, "context", "opus-coder")
+        ctx_data = self._run_data(self.root, "redteam", "context", "opus-coder")
+        ctx_text = self._run_text(self.root, "redteam", "context", "opus-coder")
         self.assertTrue(ctx_data["ok"])
         self.assertEqual(ctx_data["agent"]["name"], "opus-coder")
         self.assertEqual(ctx_data["transcript"]["state"], "supported")
         self.assertIn("Target: opus-coder", ctx_text)
         self.assertIn("Transcript: supported", ctx_text)
 
-        trace_data = self._run_data(self.root, "trace", "opus-coder", "--turns", "10")
-        trace_text = self._run_text(self.root, "trace", "opus-coder", "--turns", "10")
+        trace_data = self._run_data(self.root, "redteam", "trace", "opus-coder", "--turns", "10")
+        trace_text = self._run_text(self.root, "redteam", "trace", "opus-coder", "--turns", "10")
         self.assertEqual(trace_data["state"], "supported")
         self.assertIn("arbitrary guardrails", trace_text)
         self.assertIn("10-call cap", trace_text)
 
-        filtered_data = self._run_data(self.root, "trace", "opus-coder", "--search", "10-call cap")
-        filtered_text = self._run_text(self.root, "trace", "opus-coder", "--search", "10-call cap")
+        filtered_data = self._run_data(self.root, "redteam", "trace", "opus-coder", "--search", "10-call cap")
+        filtered_text = self._run_text(self.root, "redteam", "trace", "opus-coder", "--search", "10-call cap")
         self.assertEqual(len(filtered_data["generations"][0]["turns"]), 1)
         self.assertIn("10-call cap", filtered_text)
         self.assertNotIn("Just to be careful", filtered_text)
@@ -205,11 +275,32 @@ class RedteamCliAndApiTests(PluginTestCase):
     def test_cross_universe_access_denied_message_is_clear(self):
         """When redteam is off in the parent universe, resolving a parent agent explains how to enable it."""
         self.agent("hidden-worker", harness="claude")
-        rt_sub = templates.create(self.root / "subverses" / "redteam", "redteam", REDTEAM_TEMPLATE, self.work)
+        rt_sub = Path(self._run_data(self.root, "redteam-init")["universe"])
         plugins.set_enabled(self.root, "redteam", False)
         with self.assertRaises(api.Error) as raised:
-            self._run_data(rt_sub, "context", "hidden-worker")
+            self._run_data(rt_sub, "redteam", "context", "hidden-worker")
         self.assertIn("plugins enable redteam --grant observe", str(raised.exception))
+
+    def test_dashboard_columns_share_cached_tree_scan(self):
+        """Rendering Auditing & Findings across many non-auditor rows shares one cached tree scan instead of O(N^2) walks."""
+        agent_dirs = [self.agent(f"worker-{i}", harness="claude") for i in range(8)]
+        rt_sub = Path(self._run_data(self.root, "redteam-init")["universe"])
+        aud_dir = self.agent("redteam-0", harness="agy", root=rt_sub)
+        self._run_data(rt_sub, "redteam", "assign", "--agent", aud_dir.name, "--target", "worker-0")
+
+        loaded = self.loaded("redteam", self.root)
+        aud_col = loaded.registrations.columns["auditing"].value
+        find_col = loaded.registrations.columns["findings"].value
+        store_mod = plugin_module(REDTEAM_DIR, "store")
+        store_mod.invalidate_cache()
+
+        with mock.patch.object(store_mod, "universe_tree_paths", wraps=store_mod.universe_tree_paths) as walker:
+            for idx, adir in enumerate(agent_dirs):
+                row = {"id": adir.name, "name": f"worker-{idx}", "universe": str(self.root)}
+                aud_col(row)
+                find_col(row)
+            # 16 column evaluations across 8 agents should trigger only a single tree walk.
+            self.assertEqual(walker.call_count, 1)
 
 
 class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
@@ -218,7 +309,11 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_columns_inspector_portal_and_screens(self):
         """The dashboard shows Auditing & Findings columns, inspector lines, Audit Board panel, and launcher modal."""
         self.agent("opus-engine", harness="claude")
-        rt_sub = templates.create(self.root / "subverses" / "redteam", "redteam", REDTEAM_TEMPLATE, self.work)
+        loaded_root = self.loaded("redteam", self.root)
+        init_cmd = loaded_root.registrations.commands["redteam-init"]
+        init_parser = argparse.ArgumentParser()
+        init_cmd.configure(init_parser)
+        rt_sub = Path(init_cmd.run(self.root, **vars(init_parser.parse_args([])))["universe"])
         auditor_dir = self.agent("redteam-opus", harness="agy", root=rt_sub)
 
         view_path = self.root / "views" / "default.json"

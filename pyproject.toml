@@ -26,6 +26,5 @@ mv2_redteam = [
   "skills/**/*",
   "commands/**/*",
   "workflows/**/*",
-  "template/**/*",
-  "template/**/.gitignore",
+  "overlay/**/*",
 ]

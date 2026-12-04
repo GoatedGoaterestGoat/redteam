@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "subverse": "redteam",
-  "template": "redteam",
+  "template": "",
   "default_harness": "agy",
   "default_model": "",
   "default_effort": "",

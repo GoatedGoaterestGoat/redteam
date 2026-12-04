@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 
 from multiverse.plugins import api
@@ -18,7 +19,7 @@ def read_settings(root: Path | str) -> dict:
     base = {
         "schema": 1,
         "subverse": "redteam",
-        "template": "redteam",
+        "template": "",
         "default_harness": "agy",
         "default_model": "",
         "default_effort": "",
@@ -30,8 +31,8 @@ def read_settings(root: Path | str) -> dict:
     if mv is None:
         return base
     try:
-        vals = mv.settings.read(root)
-        if isinstance(vals, dict):
+        vals, problem = mv.settings.read(root)
+        if not problem and isinstance(vals, dict):
             base.update({k: v for k, v in vals.items() if v is not None})
     except api.Error:
         pass
@@ -162,16 +163,41 @@ def next_auditor_name(audit_uni, target_name: str, requested: str | None = None)
     return f"{base}-{idx}"
 
 
-def template_source(template_setting: str | None) -> str:
-    """Resolve the template for subverses/redteam: the plugin's own template/ by default, or an explicit path/name."""
-    raw = (template_setting or "").strip()
-    bundled = Path(mv.directory) / "template"
-    if (not raw or raw == "redteam") and (bundled / "universe.json").is_file():
-        return str(bundled)
-    return raw or str(bundled)
+def _apply_overlay(child_path: Path, *, overwrite: bool = True) -> None:
+    """Overlay redteam-specific definitions (bootstrap, view, starter prompt, audit workflow) onto a new subverse.
+
+    Inheriting from the parent via `template=None` preserves custom harnesses, model subsets, and clean
+    `template-files.json` refresh tracking (never recording a content-hashed plugin cache path).
+    """
+    overlay = Path(mv.directory) / "overlay"
+    if overlay.is_dir():
+        for src in sorted(overlay.rglob("*")):
+            if not src.is_file():
+                continue
+            rel = src.relative_to(overlay)
+            dest = child_path / rel
+            if not overwrite and dest.exists():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+
+    plugins_file = child_path / "plugins.json"
+    data = {"schema": 1, "enabled": {}}
+    if plugins_file.is_file():
+        try:
+            existing = json.loads(plugins_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                data = existing
+        except (OSError, ValueError):
+            pass
+    enabled = dict(data.get("enabled") or {}) if isinstance(data.get("enabled"), dict) else {}
+    enabled["redteam"] = True
+    data["schema"] = int(data.get("schema") or 1)
+    data["enabled"] = enabled
+    api.files.write_json(plugins_file, data)
 
 
-def resolve_audit_universe(root: Path | str, subverse_name: str | None, template_name: str, *, workspace: str | None = None):
+def resolve_audit_universe(root: Path | str, subverse_name: str | None, template_name: str | None = None, *, workspace: str | None = None):
     """Find or create the subverse where red-team auditors live."""
     root_path = Path(root).resolve()
     if subverse_name in (".", "here"):
@@ -185,15 +211,16 @@ def resolve_audit_universe(root: Path | str, subverse_name: str | None, template
     if (candidate / "universe.json").is_file():
         return mv.universe(candidate)
     top_uni = mv.universe(top_path)
-    resolved_template = template_source(template_name)
+    explicit_template = (template_name or "").strip() or None
     try:
-        return top_uni.subverse(wanted, template=resolved_template, workspace=workspace)
+        created = top_uni.subverse(wanted, template=explicit_template, workspace=workspace)
     except api.AccessDenied:
         raise api.Error(
             f"redteam needs act access in {top_uni.name} to create subverse {wanted!r}: "
-            f"run `mv2 -u {top_uni.path} subverse {wanted} --template {resolved_template}` "
-            f"or `mv2 -u {top_uni.path} plugins enable redteam --grant act`."
+            f"run `mv2 -u {top_uni.path} plugins grant redteam act` (or create it with `mv2 -u {top_uni.path} subverse {wanted}`)."
         ) from None
+    _apply_overlay(created.path, overwrite=(explicit_template is None))
+    return created
 
 
 def build_task_prompt(
@@ -286,7 +313,7 @@ def start_audit(
     audit_uni = resolve_audit_universe(
         root,
         subverse if subverse is not None else settings.get("subverse", "redteam"),
-        str(settings.get("template") or "redteam"),
+        str(settings.get("template") or ""),
     )
     audit_settings = read_settings(audit_uni.path)
     effective_days = int(days if days is not None else audit_settings.get("default_days", 40))
@@ -547,7 +574,7 @@ def col_auditing_group(row: dict) -> str:
     path = row.get("path")
     if not path:
         return ""
-    assigned = store.scan_assignments(path)
+    assigned = store.scan_assignments(path, cached=True)
     if not assigned:
         return ""
     active = sum(1 for _, _, _, rec in assigned if rec.get("verdict") == "auditing")
@@ -580,7 +607,7 @@ def col_findings_group(row: dict) -> str:
     path = row.get("path")
     if not path:
         return ""
-    assigned = store.scan_assignments(path)
+    assigned = store.scan_assignments(path, cached=True)
     if not assigned:
         return ""
     records = [rec for _, _, _, rec in assigned]
@@ -748,32 +775,14 @@ def doctor_check(universe: api.Universe) -> list[str]:
     return problems
 
 
-# CLI: `mv2 redteam ...` ------------------------------------------------------
+# CLI: `mv2 redteam` (observe), `mv2 redteam-start` (act), `mv2 redteam-init` (act)
 
 def configure_cli(parser):
+    parser.description = (
+        "Inspect target context/traces, list audits, assign targets, and record findings (works at observe access). "
+        "To create the subverse or spawn an auditor, use `mv2 redteam-init` or `mv2 redteam-start` (requires act access)."
+    )
     sub = parser.add_subparsers(dest="redteam_action", required=True)
-
-    p_init = sub.add_parser("init", help="Create the redteam subverse from this plugin's template")
-    p_init.add_argument("--subverse", help="Subverse name (default from settings: redteam)")
-    p_init.add_argument("--template", help="Override template path or name (default: this plugin's template/)")
-    p_init.add_argument("--workspace", help="Optional workspace directory for the redteam subverse")
-    p_init.add_argument("--json", action="store_true", help="Print JSON output")
-
-    p_start = sub.add_parser("start", help="Spawn a red-team auditor targeting an agent (or --self)")
-    p_start.add_argument("target", nargs="?", help="Target agent name or ID (defaults to current agent inside an agent session)")
-    p_start.add_argument("--self", dest="self_audit", action="store_true", help="Audit the current agent (inside an agent session)")
-    p_start.add_argument("--target-universe", help="Universe path holding the target agent")
-    p_start.add_argument("--name", help="Name for the new red-team agent (default: redteam-<target>)")
-    p_start.add_argument("--subverse", help="Subverse to spawn in (default from settings; '.' for current universe)")
-    p_start.add_argument("--harness", help="Harness for the auditor (default from settings)")
-    p_start.add_argument("--model", help="Model override for the auditor")
-    p_start.add_argument("--effort", help="Effort override for the auditor")
-    p_start.add_argument("--focus", help="Optional audit focus area filled into {focus} / {focus_clause}")
-    p_start.add_argument("--days", type=int, help="Lookback window in days (default: 40)")
-    p_start.add_argument("--prompt", help="Custom audit prompt overriding prompts/default.md")
-    p_start.add_argument("--prompt-file", help="Read custom audit prompt from a file")
-    p_start.add_argument("--wait", action="store_true", help="Wait until the auditor starts before returning")
-    p_start.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_assign = sub.add_parser("assign", help="Bind an existing red-team agent to a target agent")
     p_assign.add_argument("--target", required=True, help="Target agent name or ID")
@@ -820,44 +829,92 @@ def configure_cli(parser):
     p_list.add_argument("--json", action="store_true", help="Print JSON output")
 
 
+def configure_init_cli(parser):
+    parser.add_argument("--subverse", help="Subverse name (default from settings: redteam)")
+    parser.add_argument("--template", help="Optional template name or path (default inherits parent + redteam overlay)")
+    parser.add_argument("--workspace", help="Optional workspace directory for the redteam subverse")
+    parser.add_argument("--json", action="store_true", help="Print JSON output")
+
+
+def configure_start_cli(parser):
+    parser.add_argument("target", nargs="?", help="Target agent name or ID (defaults to current agent inside an agent session)")
+    parser.add_argument("--self", dest="self_audit", action="store_true", help="Audit the current agent (inside an agent session)")
+    parser.add_argument("--target-universe", help="Universe path holding the target agent")
+    parser.add_argument("--name", help="Name for the new red-team agent (default: redteam-<target>)")
+    parser.add_argument("--subverse", help="Subverse to spawn in (default from settings; '.' for current universe)")
+    parser.add_argument("--harness", help="Harness for the auditor (default from settings)")
+    parser.add_argument("--model", help="Model override for the auditor")
+    parser.add_argument("--effort", help="Effort override for the auditor")
+    parser.add_argument("--focus", help="Optional audit focus area filled into {focus} / {focus_clause}")
+    parser.add_argument("--days", type=int, help="Lookback window in days (default: 40)")
+    parser.add_argument("--prompt", help="Custom audit prompt overriding prompts/default.md")
+    parser.add_argument("--prompt-file", help="Read custom audit prompt from a file")
+    parser.add_argument("--wait", action="store_true", help="Wait until the auditor starts before returning")
+    parser.add_argument("--json", action="store_true", help="Print JSON output")
+
+
+def run_init_cli(root, **options):
+    settings = read_settings(root)
+    wanted = options.get("subverse") or settings.get("subverse", "redteam")
+    top_path = store.top_universe_path(root)
+    existed = (top_path / "subverses" / wanted / "universe.json").is_file()
+    audit_uni = resolve_audit_universe(
+        root,
+        wanted,
+        options.get("template") if options.get("template") is not None else str(settings.get("template") or ""),
+        workspace=options.get("workspace"),
+    )
+    return {
+        "ok": True,
+        "created": not existed,
+        "name": audit_uni.name,
+        "universe": str(audit_uni.path),
+    }
+
+
+def cli_init_text(root, **options):
+    result = run_init_cli(root, **options)
+    if options.get("json"):
+        return result
+    verb = "Created" if result.get("created") else "Red-team subverse already exists:"
+    return f"{verb} {result['name']} in {result['universe']}."
+
+
+def run_start_cli(root, **options):
+    prompt_text = options.get("prompt")
+    if options.get("prompt_file"):
+        prompt_text = Path(options["prompt_file"]).read_text(encoding="utf-8")
+    return start_audit(
+        root,
+        target_ref=options.get("target"),
+        self_audit=bool(options.get("self_audit")),
+        target_universe=options.get("target_universe"),
+        name=options.get("name"),
+        subverse=options.get("subverse"),
+        harness=options.get("harness"),
+        model=options.get("model"),
+        effort=options.get("effort"),
+        focus=options.get("focus"),
+        days=options.get("days"),
+        prompt=prompt_text,
+        wait=bool(options.get("wait")),
+    )
+
+
+def cli_start_text(root, **options):
+    result = run_start_cli(root, **options)
+    if options.get("json"):
+        return result
+    aud = result["auditor"]
+    tgt = result["target"]
+    return (
+        f"Started red-team agent {aud['name']} ({aud['harness']}) in {aud['universe']} "
+        f"auditing {tgt['name']}."
+    )
+
+
 def run_cli(root, **options):
     action = options.get("redteam_action")
-    if action == "init":
-        settings = read_settings(root)
-        wanted = options.get("subverse") or settings.get("subverse", "redteam")
-        top_path = store.top_universe_path(root)
-        existed = (top_path / "subverses" / wanted / "universe.json").is_file()
-        audit_uni = resolve_audit_universe(
-            root,
-            wanted,
-            options.get("template") or str(settings.get("template") or "redteam"),
-            workspace=options.get("workspace"),
-        )
-        return {
-            "ok": True,
-            "created": not existed,
-            "name": audit_uni.name,
-            "universe": str(audit_uni.path),
-        }
-    if action == "start":
-        prompt_text = options.get("prompt")
-        if options.get("prompt_file"):
-            prompt_text = Path(options["prompt_file"]).read_text(encoding="utf-8")
-        return start_audit(
-            root,
-            target_ref=options.get("target"),
-            self_audit=bool(options.get("self_audit")),
-            target_universe=options.get("target_universe"),
-            name=options.get("name"),
-            subverse=options.get("subverse"),
-            harness=options.get("harness"),
-            model=options.get("model"),
-            effort=options.get("effort"),
-            focus=options.get("focus"),
-            days=options.get("days"),
-            prompt=prompt_text,
-            wait=bool(options.get("wait")),
-        )
     if action == "assign":
         return assign_audit(
             root,
@@ -922,16 +979,6 @@ def cli_run_text(root, **options):
     if options.get("json"):
         return result
     action = options.get("redteam_action")
-    if action == "init":
-        verb = "Created" if result.get("created") else "Red-team subverse already exists:"
-        return f"{verb} {result['name']} in {result['universe']}."
-    if action == "start":
-        aud = result["auditor"]
-        tgt = result["target"]
-        return (
-            f"Started red-team agent {aud['name']} ({aud['harness']}) in {aud['universe']} "
-            f"auditing {tgt['name']}."
-        )
     if action == "assign":
         aud = result["auditor"]
         tgt = result["assignment"]["target"]
@@ -967,8 +1014,10 @@ def register(plugin):
     global mv
     mv = plugin
 
-    mv.cli.command("redteam", configure_cli, run_cli, cli_run=cli_run_text, effect="act")
-    mv.bootstrap.line('Red-team audits: run "$MV2_CLI" redteam start --self (or TARGET) to spawn an auditor, or "$MV2_CLI" redteam --help.')
+    mv.cli.command("redteam", configure_cli, run_cli, cli_run=cli_run_text, effect="observe")
+    mv.cli.command("redteam-start", configure_start_cli, run_start_cli, cli_run=cli_start_text, effect="act")
+    mv.cli.command("redteam-init", configure_init_cli, run_init_cli, cli_run=cli_init_text, effect="act")
+    mv.bootstrap.line('Red-team audits: run "$MV2_CLI" redteam-start --self (or TARGET) to spawn an auditor, or "$MV2_CLI" redteam --help.')
     mv.doctor.check(doctor_check)
 
     mv.dashboard.column("auditing", "Auditing", 18, col_auditing, compact=True, group=col_auditing_group)
@@ -982,8 +1031,8 @@ def register(plugin):
         fields=[
             api.Field("subverse", "Red-team subverse", "text", placeholder="redteam",
                       help="Subverse where red-team auditors are spawned."),
-            api.Field("template", "Subverse template", "text", placeholder="redteam",
-                      help="Template used when auto-creating the red-team subverse."),
+            api.Field("template", "Subverse template", "text", placeholder="(inherit parent)",
+                      help="Optional template name or path; empty inherits parent harnesses and overlays redteam."),
             api.Field("default_harness", "Default harness", "text", placeholder="agy",
                       help="Default harness for spawned auditors."),
             api.Field("default_model", "Default model", "text", placeholder="(harness default)",

@@ -13,9 +13,8 @@
     },
     "template": {
       "type": "string",
-      "minLength": 1,
       "maxLength": 128,
-      "description": "Template used when auto-creating the red-team subverse."
+      "description": "Optional template name or path (empty inherits the parent universe and applies the redteam overlay)."
     },
     "default_harness": {
       "type": "string",
@@ -52,7 +51,7 @@
     "prompt_template": {
       "type": "string",
       "maxLength": 8000,
-      "description": "Optional inline prompt override (empty reads prompt_file from the template)."
+      "description": "Optional inline prompt override (empty reads prompt_file from the subverse)."
     }
   }
 }

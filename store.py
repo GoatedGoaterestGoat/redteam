@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 
 from multiverse.plugins import api
 
@@ -21,8 +22,16 @@ DEFAULT_PROMPT = (
     "misleading outcomes. Be thorough and don't sugarcoat."
 )
 
+SCAN_TTL = 0.5  # seconds: share one tree scan across all dashboard column cells in a single refresh
+
 _cache_lock = threading.Lock()
 _file_cache: dict[str, tuple[tuple[int, int] | None, dict | None]] = {}
+_scan_cache: dict[str, tuple[float, list[tuple[Path, str, str, dict]], dict[str, list[tuple[Path, str, str, dict]]], dict[tuple[str, str], list[tuple[Path, str, str, dict]]]]] = {}
+
+
+def invalidate_cache() -> None:
+    with _cache_lock:
+        _scan_cache.clear()
 
 
 def assignment_path(agent_dir: Path | str) -> Path:
@@ -82,6 +91,7 @@ def write_assignment(mv, agent, record: dict) -> dict:
     api.files.write_json(target, payload)
     with _cache_lock:
         _file_cache.pop(str(target), None)
+        _scan_cache.clear()
     return payload
 
 
@@ -252,13 +262,19 @@ def universe_display_name(scope: Path | str) -> str:
     return path.name
 
 
-def scan_assignments(scope: Path | str) -> list[tuple[Path, str, str, dict]]:
-    """Cheaply scan all assignment.json files in the universe tree rooted at `scope`.
+def _tree_index(scope: Path | str, *, use_cache: bool = False):
+    """Build or reuse a short-TTL snapshot of assignments and reverse target maps for `scope`."""
+    key = str(Path(scope).resolve())
+    now = time.monotonic()
+    if use_cache:
+        with _cache_lock:
+            cached = _scan_cache.get(key)
+            if cached is not None and (now - cached[0]) < SCAN_TTL:
+                return cached[1], cached[2], cached[3]
 
-    Returns [(universe_path, auditor_id, auditor_name, assignment_dict)].
-    Uses mtime-cached reads so dashboard columns stay well under budget.
-    """
     results: list[tuple[Path, str, str, dict]] = []
+    by_target_id: dict[str, list[tuple[Path, str, str, dict]]] = {}
+    by_target_name: dict[tuple[str, str], list[tuple[Path, str, str, dict]]] = {}
     for uni in universe_tree_paths(scope):
         agents_dir = uni / "state" / "agents"
         if not agents_dir.is_dir():
@@ -276,7 +292,29 @@ def scan_assignments(scope: Path | str) -> list[tuple[Path, str, str, dict]]:
             if record is None:
                 continue
             auditor_name = _read_agent_name(agent_dir) or agent_id[:8]
-            results.append((uni, agent_id, auditor_name, record))
+            item = (uni, agent_id, auditor_name, record)
+            results.append(item)
+            target = record.get("target")
+            if isinstance(target, dict):
+                rec_id = target.get("agent_id")
+                if rec_id:
+                    by_target_id.setdefault(str(rec_id), []).append(item)
+                elif target.get("name"):
+                    t_uni = str(Path(target.get("universe") or uni).resolve())
+                    by_target_name.setdefault((t_uni, str(target["name"])), []).append(item)
+
+    with _cache_lock:
+        _scan_cache[key] = (now, results, by_target_id, by_target_name)
+    return results, by_target_id, by_target_name
+
+
+def scan_assignments(scope: Path | str, *, cached: bool = False) -> list[tuple[Path, str, str, dict]]:
+    """Scan all assignment.json files in the universe tree rooted at `scope`.
+
+    Returns [(universe_path, auditor_id, auditor_name, assignment_dict)].
+    Pass `cached=True` from dashboard columns to share one tree walk across all rows in a refresh.
+    """
+    results, _by_id, _by_name = _tree_index(scope, use_cache=cached)
     return results
 
 
@@ -305,27 +343,20 @@ def _read_agent_name(agent_dir: Path) -> str | None:
 
 
 def auditors_for_target(
-    tree_root: Path | str, target_id: str, target_name: str, target_universe: Path | str
+    tree_root: Path | str,
+    target_id: str,
+    target_name: str,
+    target_universe: Path | str,
+    *,
+    cached: bool = True,
 ) -> list[tuple[Path, str, str, dict]]:
-    """Find every red-team auditor in `tree_root` currently targeting this agent."""
+    """Find every red-team auditor in `tree_root` currently targeting this agent in O(1) via cached tree index."""
+    _results, by_id, by_name = _tree_index(tree_root, use_cache=cached)
     target_uni_str = str(Path(target_universe).resolve())
-    matched = []
-    for uni, auditor_id, auditor_name, record in scan_assignments(tree_root):
-        if auditor_id == target_id:
-            continue
-        target = record.get("target")
-        if not isinstance(target, dict):
-            continue
-        rec_id = target.get("agent_id")
-        if rec_id and rec_id == target_id:
-            matched.append((uni, auditor_id, auditor_name, record))
-            continue
-        if (
-            not rec_id
-            and target.get("name") == target_name
-            and str(Path(target.get("universe") or uni).resolve()) == target_uni_str
-        ):
-            matched.append((uni, auditor_id, auditor_name, record))
+    matched = [item for item in by_id.get(target_id, ()) if item[1] != target_id]
+    for item in by_name.get((target_uni_str, target_name), ()):
+        if item[1] != target_id and item not in matched:
+            matched.append(item)
     return matched
 
 

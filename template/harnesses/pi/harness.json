@@ -1,6 +1,0 @@
-{
-  "schema": 2,
-  "adapter": "pi",
-  "description": "Pi interactive sessions; optional extension for automatic inbox delivery.",
-  "settings": {}
-}
