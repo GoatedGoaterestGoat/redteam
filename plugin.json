@@ -3,7 +3,7 @@
   "name": "redteam",
   "version": "0.1.0",
   "description": "Red-team and audit workflows: track which agent each auditor reviews, inspect target traces, and surface findings in the dashboard",
-  "api": "1.23",
+  "api": "1.24",
   "module": "plugin",
   "default": "off",
   "extends": [
