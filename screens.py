@@ -29,15 +29,32 @@ _DROPDOWN_CSS = """
     background: $mv-surface0;
     color: $mv-text;
 }
+.frow Select > SelectCurrent Static#label {
+    padding: 0;
+}
 .frow Select:focus > SelectCurrent {
     background: $mv-surface1;
     color: $mv-teal;
 }
 .frow Select > SelectOverlay {
-    background: $mv-mantle;
-    border: tall $mv-surface1;
+    background: $mv-crust;
+    border: solid $mv-overlay1;
 }
 """
+
+
+def _set_select_options(widget: Select, options: list[tuple[str, str]], value: str) -> None:
+    """Replace a mounted Select's options and refresh its closed display label even when `value` is unchanged."""
+    widget.set_options(options)
+    widget.value = value
+    try:
+        current = widget.query_one("SelectCurrent")
+    except Exception:
+        return
+    for label, opt_value in options:
+        if opt_value == value:
+            current.update(label)
+            break
 
 
 def _selected_agent_id(app) -> str | None:
@@ -201,8 +218,7 @@ class _ModelPickerMixin:
         self._syncing = True
         try:
             model_select = self.widgets["model"]
-            model_select.set_options(model_opts)
-            model_select.value = model_val
+            _set_select_options(model_select, model_opts, model_val)
             self.rows["model"].display = has_list
 
             custom_input = self.widgets["model_custom"]
@@ -218,8 +234,7 @@ class _ModelPickerMixin:
         effort_opts, effort_val, visible = _effort_select_options(info, selected_model, current_effort)
         self._has_efforts = visible
         effort_select = self.widgets["effort"]
-        effort_select.set_options(effort_opts)
-        effort_select.value = effort_val
+        _set_select_options(effort_select, effort_opts, effort_val)
         self.rows["effort"].display = visible
 
     @work(group="model-choices", exclusive=True)

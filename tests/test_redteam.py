@@ -409,6 +409,7 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             harness_sel.value = "claude"
             await d.until(lambda: "claude" in screen._model_cache, "claude model choices to load")
             await d.settle()
+            self.assertNotIn("Gemini", str(model_sel.query_one("SelectCurrent").query_one("#label").render()))
             claude_models = [m["id"] for m in (screen._model_cache["claude"] or {}).get("models", [])]
             self.assertTrue(claude_models)
             chosen_model = claude_models[0]
