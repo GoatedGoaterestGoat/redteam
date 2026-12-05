@@ -313,8 +313,8 @@ class RedteamCliAndApiTests(PluginTestCase):
 class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
     plugin = REDTEAM_DIR
 
-    async def test_columns_inspector_portal_and_screens(self):
-        """The dashboard shows Auditing & Findings columns, inspector lines, Audit Board panel, and launcher modal."""
+    async def test_columns_inspector_action_and_screens(self):
+        """The dashboard shows Auditing & Findings columns, inspector lines, no Audit Board panel, quick palette action, and modals."""
         self.agent("opus-engine", harness="claude")
         loaded_root = self.loaded("redteam", self.root)
         init_cmd = loaded_root.registrations.commands["redteam-init"]
@@ -328,11 +328,8 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
         top_view["columns"] = ["name", "status", "redteam:auditing", "redteam:findings", "summary"]
         write(view_path, top_view)
 
-        report_file = rt_sub / "artifacts" / "audits" / "opus-engine.md"
-        report_file.parent.mkdir(parents=True, exist_ok=True)
-        report_file.write_text("# Audit Report\n\nFound arbitrary guardrail.\n", encoding="utf-8")
-
         loaded = self.loaded("redteam", rt_sub)
+        self.assertEqual(loaded.registrations.panels, {})
         cmd = loaded.registrations.commands["redteam"]
         parser = argparse.ArgumentParser()
         cmd.configure(parser)
@@ -369,39 +366,98 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("Auditing opus-engine" in (line or "") for line in aud_lines))
             self.assertTrue(any("Findings: 1C" in (line or "") for line in aud_lines))
 
-            await d.enter("Red Team")
-            portal_text = "\n".join(d.local_view())
-            self.assertIn("1 audits", portal_text)
-            self.assertIn("1C", portal_text)
-            from textual.widgets import DataTable
-            local_view = d.app.query_one("#local-view")
-            tables = list(local_view.query(DataTable))
-            self.assertEqual(len(tables), 2)
-            table_cells = [
-                getattr(cell, "plain", str(cell))
-                for tbl in tables
-                for idx in range(tbl.row_count)
-                for cell in tbl.get_row_at(idx)
-            ]
-            self.assertIn("opus-engine", table_cells)
-            self.assertIn("Unnecessary guardrail blocks engine", table_cells)
-            self.assertIn("engine.py:42", table_cells)
+            # Quick palette action on a subverse folder row reports guidance cleanly (no error).
+            d.select("Red Team")
+            await d.run_action("redteam: Audit selected agent")
+            self.assertIn("Select an agent row first", d.status)
 
-            await d.back()
+            # Quick palette action on an agent row immediately launches an auditor for that agent.
+            spawn_calls = []
+
+            def fake_spawn(self_uni, name, *, harness="codex", task=None, model=None, effort=None, wait=False):
+                spawn_calls.append({
+                    "universe": self_uni.path, "name": name, "harness": harness,
+                    "model": model, "effort": effort, "task": task,
+                })
+                created = self.agent(name, harness=harness, root=self_uni.path)
+                return self_uni.agent(created.name)
+
+            d.select("opus-engine")
+            with mock.patch.object(api.Universe, "spawn", fake_spawn):
+                await d.run_action("redteam: Audit selected agent")
+            self.assertIn("Started red-team agent", d.status)
+            self.assertIn("auditing opus-engine", d.status)
+            self.assertEqual(spawn_calls[-1]["name"], "redteam-opus-engine")
+
+            # Start audit modal: non-colliding suggested name, editable custom name, and backend-powered
+            # Harness / Model / Effort Select dropdowns.
+            from textual.widgets import Input, Select
             screen = await d.run_action("redteam: Start audit")
             await d.until(lambda: getattr(screen, "_loaded", False), "Start audit screen to populate")
             prompt_area = screen.query_one("#rt-prompt")
             self.assertIn("Audit opus-engine's recent work over the past 40 days.", prompt_area.text)
             self.assertIn("Be thorough and don't sugarcoat.", prompt_area.text)
 
-            def fake_spawn(self_uni, name, *, harness="codex", task=None, model=None, effort=None, wait=False):
-                created = self.agent(name, harness=harness, root=self_uni.path)
-                return self_uni.agent(created.name)
+            name_input = screen.query_one("#rt-name", Input)
+            self.assertEqual(name_input.value, "redteam-opus-engine-2")
+            name_input.value = "my-custom-auditor"
+
+            harness_sel = screen.query_one("#rt-harness", Select)
+            model_sel = screen.query_one("#rt-model", Select)
+            effort_sel = screen.query_one("#rt-effort", Select)
+            self.assertTrue(screen.rows["model"].display)
+            harness_sel.value = "claude"
+            await d.until(lambda: "claude" in screen._model_cache, "claude model choices to load")
+            await d.settle()
+            claude_models = [m["id"] for m in (screen._model_cache["claude"] or {}).get("models", [])]
+            self.assertTrue(claude_models)
+            chosen_model = claude_models[0]
+            model_sel.value = chosen_model
+            await d.settle()
+            chosen_effort = None
+            if screen.rows["effort"].display:
+                efforts = list(
+                    next(m for m in screen._model_cache["claude"]["models"] if m["id"] == chosen_model).get("efforts") or ()
+                )
+                if efforts:
+                    chosen_effort = efforts[0]
+                    effort_sel.value = chosen_effort
+                    await d.settle()
 
             with mock.patch.object(api.Universe, "spawn", fake_spawn):
                 await d.press("ctrl+enter")
                 await d.until(lambda: d.screen is not screen, "Start audit screen to close")
-            self.assertIn("Started red-team agent", d.status)
+            self.assertIn("Started red-team agent my-custom-auditor", d.status)
+            self.assertEqual(spawn_calls[-1]["name"], "my-custom-auditor")
+            self.assertEqual(spawn_calls[-1]["harness"], "claude")
+            self.assertEqual(spawn_calls[-1]["model"], chosen_model)
+            self.assertEqual(spawn_calls[-1]["effort"], chosen_effort)
+
+            # Settings screen under P -> redteam -> Enter exposes dropdowns and configurable name prefix.
+            settings_screen = await d.open_settings("redteam")
+            await d.until(lambda: getattr(settings_screen, "_loaded", False), "Settings screen to populate")
+            settings_screen.query_one("#rts-prefix", Input).value = "audit"
+            settings_screen.query_one("#rts-harness", Select).value = "claude"
+            await d.until(lambda: "claude" in settings_screen._model_cache, "settings claude models to load")
+            await d.settle()
+            settings_screen.query_one("#rts-model", Select).value = chosen_model
+            await d.settle()
+            await d.press("ctrl+enter")
+            await d.until(lambda: d.screen is not settings_screen, "Settings screen to save")
+            saved_settings = read(self.root / "plugin-settings" / "redteam.json")
+            self.assertEqual(saved_settings["name_prefix"], "audit")
+            self.assertEqual(saved_settings["default_harness"], "claude")
+            self.assertEqual(saved_settings["default_model"], chosen_model)
+            await d.press("escape")
+            await d.settle()
+
+            # Saved name_prefix & defaults take effect on the next quick audit action.
+            d.select("opus-engine")
+            with mock.patch.object(api.Universe, "spawn", fake_spawn):
+                await d.run_action("redteam: Audit selected agent")
+            self.assertEqual(spawn_calls[-1]["name"], "audit-opus-engine")
+            self.assertEqual(spawn_calls[-1]["harness"], "claude")
+            self.assertEqual(spawn_calls[-1]["model"], chosen_model)
 
             assign_screen = await d.run_action("redteam: Assign target")
             await d.until(lambda: getattr(assign_screen, "_loaded", False), "Assign target screen to populate")

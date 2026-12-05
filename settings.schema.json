@@ -11,6 +11,11 @@
       "maxLength": 64,
       "description": "Subverse where red-team auditors are spawned."
     },
+    "name_prefix": {
+      "type": "string",
+      "maxLength": 48,
+      "description": "Prefix for auto-generated auditor names (e.g. 'redteam' -> redteam-<target>)."
+    },
     "template": {
       "type": "string",
       "maxLength": 128,

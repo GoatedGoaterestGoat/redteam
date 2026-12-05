@@ -13,7 +13,7 @@
     "doctor",
     "dashboard.column",
     "dashboard.inspector",
-    "dashboard.panel",
+    "dashboard.action",
     "dashboard.screen",
     "dashboard.settings"
   ],

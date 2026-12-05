@@ -22,6 +22,7 @@ def read_settings(root: Path | str) -> dict:
     base = {
         "schema": 1,
         "subverse": "redteam",
+        "name_prefix": "redteam",
         "template": "",
         "default_harness": "agy",
         "default_model": "",
@@ -147,13 +148,38 @@ def pick_harness(uni_path: Path | str, requested: str | None, settings: dict) ->
     return "codex"
 
 
-def next_auditor_name(audit_uni, target_name: str, requested: str | None = None) -> str:
+def _default_auditor_base(target_name: str, prefix: str | None = None) -> str:
+    clean_prefix = store.slugify(prefix) if prefix and prefix.strip() else ""
+    target_slug = store.slugify(target_name)
+    if clean_prefix:
+        return f"{clean_prefix}-{target_slug}"
+    return f"redteam-{target_slug}"
+
+
+def suggest_auditor_name(audit_path: Path | None, target_name: str, *, prefix: str | None = None) -> str:
+    """Suggest the next unused auditor name in `audit_path` (works even before the subverse exists)."""
+    existing: set[str] = set()
+    if audit_path is not None and (audit_path / "universe.json").is_file() and mv is not None:
+        try:
+            existing = {a.name for a in mv.universe(audit_path).agents(recursive=False)}
+        except api.Error:
+            pass
+    base = _default_auditor_base(target_name, prefix)
+    if base not in existing:
+        return base
+    idx = 2
+    while f"{base}-{idx}" in existing:
+        idx += 1
+    return f"{base}-{idx}"
+
+
+def next_auditor_name(audit_uni, target_name: str, requested: str | None = None, *, prefix: str | None = None) -> str:
     existing = set()
     try:
         existing = {a.name for a in audit_uni.agents(recursive=False)}
     except api.Error:
         pass
-    base = (requested or f"redteam-{store.slugify(target_name)}").strip()
+    base = (requested or _default_auditor_base(target_name, prefix)).strip()
     if requested:
         if base in existing:
             raise api.Error(f"Agent {base!r} already exists in {audit_uni.name}")
@@ -328,18 +354,18 @@ def start_audit(
         subverse if subverse is not None else settings.get("subverse", "redteam"),
         str(settings.get("template") or ""),
     )
-    audit_settings = read_settings(audit_uni.path)
-    effective_days = int(days if days is not None else audit_settings.get("default_days", 40))
-    effective_focus = (focus if focus is not None else str(audit_settings.get("default_focus") or "")).strip()
-    effective_harness = pick_harness(audit_uni.path, harness, audit_settings)
-    effective_model = (model if model is not None else str(audit_settings.get("default_model") or "")).strip() or None
-    effective_effort = (effort if effort is not None else str(audit_settings.get("default_effort") or "")).strip() or None
+    effective_days = int(days if days is not None else settings.get("default_days", 40))
+    effective_focus = (focus if focus is not None else str(settings.get("default_focus") or "")).strip()
+    effective_harness = pick_harness(audit_uni.path, harness, settings)
+    effective_model = (model if model is not None else str(settings.get("default_model") or "")).strip() or None
+    effective_effort = (effort if effort is not None else str(settings.get("default_effort") or "")).strip() or None
+    name_prefix = str(settings.get("name_prefix") or "redteam")
 
-    auditor_name = next_auditor_name(audit_uni, target.name, requested=name)
+    auditor_name = next_auditor_name(audit_uni, target.name, requested=name, prefix=name_prefix)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     report_relpath = f"artifacts/audits/{store.slugify(target.name)}-{stamp}.md"
 
-    prompt_template = store.load_prompt_template(audit_uni.path, root, audit_settings)
+    prompt_template = store.load_prompt_template(audit_uni.path, root, settings)
     base_prompt = (
         prompt.strip()
         if prompt and prompt.strip()
@@ -677,86 +703,24 @@ def inspector_findings(row: dict) -> str | None:
     return " · ".join(parts)
 
 
-def render_board(context: api.PanelContext):
-    """Render the Audit Board panel in the subverse portal."""
-    scope = context.universe.path
-    assigned = store.scan_assignments(scope)
-    if not assigned:
-        return api.Markdown(
-            "No red-team audits assigned here yet.\n\n"
-            "Press `Ctrl-p` and choose **redteam: Start audit** (or run `mv2 redteam-start TARGET`) "
-            "to launch an auditor against any agent."
+def action_audit_selected(context) -> str:
+    """Command-palette action: immediately start a red-team audit targeting the highlighted agent row."""
+    row = getattr(context, "row", None)
+    if not isinstance(row, dict) or not row.get("id") or not row.get("universe"):
+        return "Select an agent row first (or open redteam: Start audit to pick one)."
+    try:
+        res = start_audit(
+            context.scope,
+            target_ref=str(row["id"]),
+            target_universe=str(row["universe"]),
         )
-
-    records = [rec for _, _, _, rec in assigned]
-    totals = store.sum_counts(records)
-    active = sum(1 for rec in records if rec.get("verdict") == "auditing")
-    with_issues = sum(1 for rec in records if rec.get("verdict") == "issues" or any(store.normalized_counts(rec).values()))
-    clean = sum(1 for rec in records if rec.get("verdict") == "clean")
-    summary_text = (
-        f"**{len(assigned)} audits** · {active} active · {with_issues} with issues · {clean} clean"
-        + (f" · totals: **{store.format_counts(totals)}**" if any(totals.values()) else "")
+    except api.Error as exc:
+        return f"redteam: {exc}"
+    subverse_name = Path(res["auditor"]["universe"]).name
+    return (
+        f"Started red-team agent {res['auditor']['name']} ({res['auditor']['harness']}) "
+        f"auditing {res['target']['name']} in {subverse_name}."
     )
-
-    audit_rows = []
-    finding_rows = []
-    artifact_items = []
-    seen_reports: set[str] = set()
-    for uni_path, _aid, auditor_name, rec in assigned:
-        target = rec.get("target") if isinstance(rec.get("target"), dict) else {}
-        target_name = api.text.clean(target.get("name") or "—")
-        window = f"{rec.get('days')}d" if rec.get("days") else "—"
-        verdict = api.text.clean(rec.get("verdict") or "auditing")
-        counts_str = store.format_counts(store.normalized_counts(rec), verdict)
-        focus = api.text.clean(rec.get("focus") or "—")
-        audit_rows.append((auditor_name, target_name, window, verdict, counts_str, focus))
-
-        for item in rec.get("findings") or ():
-            if not isinstance(item, dict):
-                continue
-            finding_rows.append((
-                api.text.clean(item.get("id") or "—"),
-                api.text.clean(item.get("severity") or "high"),
-                auditor_name,
-                target_name,
-                api.text.clean(item.get("title") or ""),
-                api.text.clean(item.get("evidence") or "—"),
-            ))
-
-        report = (rec.get("report") or "").strip()
-        if report:
-            candidate = (uni_path / report).resolve()
-            try:
-                rel = str(candidate.relative_to(scope.resolve()))
-            except ValueError:
-                rel = None
-            if rel and candidate.is_file() and rel not in seen_reports:
-                seen_reports.add(rel)
-                artifact_items.append(
-                    api.Artifact(
-                        label=f"{auditor_name} → {target_name}",
-                        path=rel,
-                        description=f"{verdict} ({counts_str})",
-                    )
-                )
-
-    blocks = [
-        api.Markdown(summary_text),
-        api.Table(
-            columns=("Auditor", "Target", "Window", "Verdict", "Findings", "Focus"),
-            rows=tuple(audit_rows),
-        ),
-    ]
-    if finding_rows:
-        blocks.append(
-            api.Table(
-                columns=("ID", "Severity", "Auditor", "Target", "Finding", "Evidence"),
-                rows=tuple(finding_rows[:50]),
-            )
-        )
-    if artifact_items:
-        blocks.append(api.Artifacts(items=tuple(artifact_items)))
-    return blocks
 
 
 def doctor_check(universe: api.Universe) -> list[str]:
@@ -1037,28 +1001,7 @@ def register(plugin):
     mv.dashboard.column("findings", "Findings", 12, col_findings, compact=True, group=col_findings_group)
     mv.dashboard.inspector(inspector_target)
     mv.dashboard.inspector(inspector_findings)
-    mv.dashboard.panel("board", render_board, title="Audit Board", auto=True)
+    mv.dashboard.action("Audit selected agent", action_audit_selected, effect="act")
     mv.dashboard.screen("Start audit", "screens:StartAuditScreen")
     mv.dashboard.screen("Assign target", "screens:AssignTargetScreen")
-    mv.dashboard.settings(
-        fields=[
-            api.Field("subverse", "Red-team subverse", "text", placeholder="redteam",
-                      help="Subverse where red-team auditors are spawned."),
-            api.Field("template", "Subverse template", "text", placeholder="(inherit parent)",
-                      help="Optional template name or path; empty inherits parent harnesses and overlays redteam."),
-            api.Field("default_harness", "Default harness", "text", placeholder="agy",
-                      help="Default harness for spawned auditors."),
-            api.Field("default_model", "Default model", "text", placeholder="(harness default)",
-                      help="Optional model override for spawned auditors."),
-            api.Field("default_effort", "Default effort", "text", placeholder="(harness default)",
-                      help="Optional effort override for spawned auditors."),
-            api.Field("default_days", "Lookback (days)", "int", placeholder="40",
-                      help="Default audit lookback window in days."),
-            api.Field("default_focus", "Default focus", "text", placeholder="(optional)",
-                      help="Optional scope filled into {focus} / {focus_clause}."),
-            api.Field("prompt_file", "Prompt file", "text", placeholder="prompts/default.md",
-                      help="Markdown prompt path relative to the redteam subverse."),
-            api.Field("prompt_template", "Prompt override", "text", placeholder="(uses prompt_file)",
-                      help="Optional inline override; supports {agent}, {focus}, {focus_clause}, {days}."),
-        ]
-    )
+    mv.dashboard.settings(screen="screens:SettingsScreen")
