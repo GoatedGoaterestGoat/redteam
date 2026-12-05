@@ -14,6 +14,9 @@ mv = None  # bound during register(mv)
 
 # Settings & universe helpers -------------------------------------------------
 
+SUBVERSE_DESCRIPTION = "Red-team auditors reviewing other agents' work, traces, code, and decisions."
+
+
 def read_settings(root: Path | str) -> dict:
     """Effective redteam settings for `root`, falling back to defaults."""
     base = {
@@ -195,6 +198,16 @@ def _apply_overlay(child_path: Path, *, overwrite: bool = True) -> None:
     data["schema"] = int(data.get("schema") or 1)
     data["enabled"] = enabled
     api.files.write_json(plugins_file, data)
+
+    meta_file = child_path / "universe.json"
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = None
+        if isinstance(meta, dict) and (overwrite or not str(meta.get("description") or "").strip()):
+            meta["description"] = SUBVERSE_DESCRIPTION
+            api.files.write_json(meta_file, meta)
 
 
 def resolve_audit_universe(root: Path | str, subverse_name: str | None, template_name: str | None = None, *, workspace: str | None = None):

@@ -58,9 +58,16 @@ class RedteamCliAndApiTests(PluginTestCase):
         plan = api.Plugin(loaded).universe(rt_sub).refresh(apply=False)
         self.assertIsInstance(plan, dict)
 
-        # Red-team overlay files are in place and bootstrap stays compact.
+        # Red-team overlay files and universe description are in place, and bootstrap stays compact.
         self.assertTrue((rt_sub / "prompts" / "default.md").is_file())
         self.assertEqual(read(rt_sub / "views" / "default.json")["accent"], "#f38ba8")
+        rt_meta = read(rt_sub / "universe.json")
+        parent_meta = read(self.root / "universe.json")
+        self.assertNotEqual(rt_meta["description"], parent_meta.get("description"))
+        self.assertIn("Red-team auditors", rt_meta["description"])
+        self.assertTrue(rt_meta.get("id"))
+        self.assertNotEqual(rt_meta["id"], parent_meta["id"])
+        self.assertEqual(rt_meta["name"], "redteam")
         self.assertIn("redteam", plugins.on_here(rt_sub))
         prompt = catalog.bootstrap(rt_sub, {"id": "test", "name": "test", "universe_id": "test"})
         self.assertLess(len(prompt.split()), 260)
