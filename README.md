@@ -35,9 +35,9 @@ mv2 redteam-init
 - **Inspector lines:** target agent, harness, lookback window, focus, verdict, finding count, and report path.
 - **Dashboard command palette (`Ctrl-p`):**
   - **redteam: Audit selected agent:** immediately start a red-team auditor targeting the currently highlighted agent using your universe's configured defaults (auto-creating `subverses/redteam` if needed).
-  - **redteam: Start audit:** pick a target agent, customize the auditor name, choose harness/model/effort with native `mv2` `FieldScreen` pickers (`←/→`) backed by the universe's allowed harness models, set lookback/focus, edit the rendered prompt from `prompts/default.md`, and launch the auditor.
+  - **redteam: Start audit:** pick a target agent, customize the auditor name, choose harness/model/effort from `mv2`'s live harness model dropdowns, set lookback/focus, edit the rendered prompt from `prompts/default.md`, and launch the auditor.
   - **redteam: Assign target:** bind or update an existing agent's audit assignment.
-- **Dashboard settings (`P` → `redteam` → `Enter`):** configure the red-team subverse, auditor name prefix (`name_prefix`), default harness/model/effort (with native `FieldScreen` pickers), lookback window, focus, and prompt template.
+- **Dashboard settings (`P` → `redteam` → `Enter`):** configure the red-team subverse, auditor name prefix (`name_prefix`), default harness/model/effort (with live dropdowns), lookback window, focus, and prompt template.
 - **CLI:**
   - `mv2 redteam-init [--subverse NAME]` (`act`) — create `subverses/redteam` inheriting parent harnesses with the redteam overlay.
   - `mv2 redteam-start [TARGET | --self]` (`act`) — spawn a red-team auditor targeting `TARGET` (or the current agent inside an agent session), auto-creating `subverses/redteam` if needed.
