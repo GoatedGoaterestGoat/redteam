@@ -390,30 +390,36 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(spawn_calls[-1]["name"], "redteam-opus-engine")
 
             # Start audit modal: non-colliding suggested name, editable custom name, and backend-powered
-            # Harness / Model / Effort Select dropdowns.
-            from textual.widgets import Input, Select
+            # native FieldScreen Choice pickers for Harness / Model / Effort.
+            def pick_choice(widget, target_value):
+                for _ in range(len(widget.options)):
+                    if widget.value == target_value:
+                        return
+                    widget.action_step(1)
+                self.fail(f"{target_value!r} not in {[v for v, _ in widget.options]}")
+
             screen = await d.run_action("redteam: Start audit")
             await d.until(lambda: getattr(screen, "_loaded", False), "Start audit screen to populate")
             prompt_area = screen.query_one("#rt-prompt")
             self.assertIn("Audit opus-engine's recent work over the past 40 days.", prompt_area.text)
             self.assertIn("Be thorough and don't sugarcoat.", prompt_area.text)
 
-            name_input = screen.query_one("#rt-name", Input)
+            name_input = screen.widgets["name"]
             self.assertEqual(name_input.value, "redteam-opus-engine-2")
             name_input.value = "my-custom-auditor"
 
-            harness_sel = screen.query_one("#rt-harness", Select)
-            model_sel = screen.query_one("#rt-model", Select)
-            effort_sel = screen.query_one("#rt-effort", Select)
+            harness_choice = screen.widgets["harness"]
+            model_choice = screen.widgets["model"]
+            effort_choice = screen.widgets["effort"]
             self.assertTrue(screen.rows["model"].display)
-            harness_sel.value = "claude"
+            pick_choice(harness_choice, "claude")
             await d.until(lambda: "claude" in screen._model_cache, "claude model choices to load")
             await d.settle()
-            self.assertNotIn("Gemini", str(model_sel.query_one("SelectCurrent").query_one("#label").render()))
+            self.assertNotIn("Gemini", str(model_choice.render()))
             claude_models = [m["id"] for m in (screen._model_cache["claude"] or {}).get("models", [])]
             self.assertTrue(claude_models)
             chosen_model = claude_models[0]
-            model_sel.value = chosen_model
+            pick_choice(model_choice, chosen_model)
             await d.settle()
             chosen_effort = None
             if screen.rows["effort"].display:
@@ -422,7 +428,7 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 )
                 if efforts:
                     chosen_effort = efforts[0]
-                    effort_sel.value = chosen_effort
+                    pick_choice(effort_choice, chosen_effort)
                     await d.settle()
 
             with mock.patch.object(api.Universe, "spawn", fake_spawn):
@@ -434,14 +440,14 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(spawn_calls[-1]["model"], chosen_model)
             self.assertEqual(spawn_calls[-1]["effort"], chosen_effort)
 
-            # Settings screen under P -> redteam -> Enter exposes dropdowns and configurable name prefix.
+            # Settings screen under P -> redteam -> Enter exposes Choice pickers and configurable name prefix.
             settings_screen = await d.open_settings("redteam")
             await d.until(lambda: getattr(settings_screen, "_loaded", False), "Settings screen to populate")
-            settings_screen.query_one("#rts-prefix", Input).value = "audit"
-            settings_screen.query_one("#rts-harness", Select).value = "claude"
+            settings_screen.widgets["name_prefix"].value = "audit"
+            pick_choice(settings_screen.widgets["harness"], "claude")
             await d.until(lambda: "claude" in settings_screen._model_cache, "settings claude models to load")
             await d.settle()
-            settings_screen.query_one("#rts-model", Select).value = chosen_model
+            pick_choice(settings_screen.widgets["model"], chosen_model)
             await d.settle()
             await d.press("ctrl+enter")
             await d.until(lambda: d.screen is not settings_screen, "Settings screen to save")
