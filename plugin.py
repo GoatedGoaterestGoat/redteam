@@ -374,7 +374,7 @@ def start_audit(
     effective_focus = (focus if focus is not None else str(settings.get("default_focus") or "")).strip()
     effective_harness = pick_harness(audit_uni.path, harness, settings)
     configured_harness = str(settings.get("default_harness") or "").strip()
-    same_harness = (harness is None) or (effective_harness == configured_harness)
+    same_harness = bool(configured_harness) and (effective_harness == configured_harness)
     effective_model = (
         model if model is not None else (str(settings.get("default_model") or "") if same_harness else "")
     ).strip() or None
@@ -733,7 +733,7 @@ def action_audit_selected(context) -> str:
     agent_dir = _agent_dir_from_row(row)
     if agent_dir is not None and store.read_assignment(agent_dir) is not None:
         name = api.text.clean(row.get("name") or "That agent")
-        return f"{name} is already a red-team auditor; select a target agent or use redteam: Start audit."
+        return f"{name} is an auditor; pick a target or use Start audit."
     try:
         res = start_audit(
             store.top_universe_path(context.scope),

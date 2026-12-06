@@ -393,7 +393,7 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             d.select("redteam-opus")
             with mock.patch.object(api.Universe, "spawn", fake_spawn):
                 await d.run_action("redteam: Audit selected agent")
-            self.assertIn("already a red-team auditor", d.status)
+            self.assertIn("is an auditor", d.status)
             self.assertEqual(len(spawn_calls), 0)
 
             d.select("opus-engine")
@@ -660,6 +660,113 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(assign.widgets["target"].size.width, 16)
             self.assertGreaterEqual(assign.widgets["verdict"].size.width, 16)
             await d_narrow.press("escape")
+
+        # Starting via CLI directly from inside subverses/redteam still uses TOP universe defaults,
+        # and falling back from a missing default_harness does NOT leak its saved model/effort.
+        rt_loaded = self.loaded("redteam", rt_sub)
+        start_cmd = rt_loaded.registrations.commands["redteam-start"]
+        sp = argparse.ArgumentParser()
+        start_cmd.configure(sp)
+        # Restore valid claude config first, then test starting from inside rt_sub.
+        write(claude_cfg_path, {"schema": 2, "adapter": "claude", "settings": {"model": "claude-opus-5-5"}})
+        with mock.patch.object(api.Universe, "spawn", fake_spawn):
+            start_cmd.run(rt_sub, **vars(sp.parse_args(["main-worker"])))
+        self.assertEqual(spawn_calls[-1]["harness"], "claude")
+        self.assertEqual(spawn_calls[-1]["model"], "claude-opus-5-5")
+        self.assertEqual(spawn_calls[-1]["effort"], "high")
+        self.assertIn("past 7 days", spawn_calls[-1]["task"])
+
+        # Now remove claude from rt_sub so pick_harness falls back to agy/codex: Claude's saved model/effort must NOT follow.
+        shutil.rmtree(rt_sub / "harnesses" / "claude")
+        with mock.patch.object(api.Universe, "spawn", fake_spawn):
+            start_cmd.run(rt_sub, **vars(sp.parse_args(["main-worker"])))
+        self.assertNotEqual(spawn_calls[-1]["harness"], "claude")
+        self.assertIsNone(spawn_calls[-1]["model"])
+        self.assertIsNone(spawn_calls[-1]["effort"])
+
+    async def test_settings_preserves_effort_for_alias_and_missing_catalog_and_harness_default_label(self):
+        """Saving Settings unchanged preserves saved effort for model aliases ('sonnet') and harnesses without a model catalog;
+        'default' label reflects harness.json settings.model and narrowed lists without settings.model disallow unset."""
+        self.agent("worker-1", harness="claude")
+        write(self.root / "harnesses" / "standin" / "harness.json", {
+            "schema": 1,
+            "spawn": ["true"],
+            "description": "Stand-in without models",
+        })
+        # Case 1: Saved alias 'sonnet' + effort 'high' -> resolves via catalog aliases, shows Effort='high', preserves both unchanged.
+        write(self.root / "plugin-settings" / "redteam.json", {
+            "schema": 1,
+            "subverse": "redteam",
+            "name_prefix": "redteam",
+            "template": "",
+            "default_harness": "claude",
+            "default_model": "sonnet",
+            "default_effort": "high",
+            "default_days": 40,
+            "default_focus": "",
+            "prompt_file": "prompts/default.md",
+            "prompt_template": "",
+        })
+        # Also set harness.json settings.model = 'sonnet' to verify default label reflects harness.json (not Opus 5.5).
+        claude_cfg = self.root / "harnesses" / "claude" / "harness.json"
+        write(claude_cfg, {"schema": 2, "adapter": "claude", "settings": {"model": "sonnet"}})
+
+        async with self.dashboard(size=(132, 36)) as d:
+            settings_screen = await d.open_settings("redteam")
+            await d.until(lambda: getattr(settings_screen, "_loaded", False), "Settings for alias to load")
+            await d.settle()
+            self.assertTrue(settings_screen.rows["effort"].display)
+            self.assertEqual(settings_screen._selected_effort_value(), "high")
+            info = settings_screen._model_cache["claude"]
+            self.assertIn("Sonnet", info["default_label"] or "")
+            self.assertNotIn("Opus", info["default_label"] or "")
+            await d.press("ctrl+enter")
+            await d.until(lambda: d.screen is not settings_screen, "Settings alias save to close")
+            saved = read(self.root / "plugin-settings" / "redteam.json")
+            self.assertEqual(saved["default_model"], "sonnet")
+            self.assertEqual(saved["default_effort"], "high")
+            await d.press("escape")
+            await d.settle()
+
+            # Case 2: Saved harness with no model catalog + saved effort 'high' -> effort row hidden, Ctrl+Enter preserves 'high'.
+            write(self.root / "plugin-settings" / "redteam.json", {
+                **saved,
+                "default_harness": "standin",
+                "default_model": "custom-x",
+                "default_effort": "high",
+            })
+            settings2 = await d.open_settings("redteam")
+            await d.until(lambda: getattr(settings2, "_loaded", False), "Settings for standin to load")
+            await d.settle()
+            self.assertFalse(settings2.rows["effort"].display)
+            await d.press("ctrl+enter")
+            await d.until(lambda: d.screen is not settings2, "Settings standin save to close")
+            saved2 = read(self.root / "plugin-settings" / "redteam.json")
+            self.assertEqual(saved2["default_model"], "custom-x")
+            self.assertEqual(saved2["default_effort"], "high")
+            await d.press("escape")
+            await d.settle()
+
+            # Case 3: Narrowed settings.models with NO settings.model -> 'default' is NOT offered (unset=False).
+            write(claude_cfg, {
+                "schema": 2,
+                "adapter": "claude",
+                "settings": {"models": {"claude-opus-5-5": {"efforts": ["high", "max"]}}},
+            })
+            write(self.root / "plugin-settings" / "redteam.json", {
+                **saved,
+                "default_harness": "claude",
+                "default_model": "",
+                "default_effort": "",
+            })
+            start_screen = await d.run_action("redteam: Start audit")
+            await d.until(lambda: getattr(start_screen, "_loaded", False), "Start audit narrowed to load")
+            await d.settle()
+            narrowed_info = start_screen._model_cache["claude"]
+            self.assertFalse(narrowed_info["unset"])
+            self.assertEqual(start_screen._selected_model_value(), "claude-opus-5-5")
+            self.assertEqual(start_screen._selected_effort_value(), "high")
+            await d.press("escape")
 
 
 if __name__ == "__main__":

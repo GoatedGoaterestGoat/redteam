@@ -59,10 +59,17 @@ def _selected_agent_id(app) -> str | None:
     return None
 
 
-def _fetch_model_catalog(scope: Path, harness: str, fallback_scope: Path | None = None) -> dict:
+def _fetch_model_catalog(
+    scope: Path,
+    harness: str,
+    fallback_scope: Path | None = None,
+    *,
+    resolve_model: str | None = None,
+) -> dict:
     """Read a harness's allowed models & efforts via the public plugin API (`universe.harness(name).models()`)."""
     empty = {
         "models": [],
+        "aliases": {},
         "free_form": True,
         "unset": True,
         "default_model": None,
@@ -74,62 +81,111 @@ def _fetch_model_catalog(scope: Path, harness: str, fallback_scope: Path | None 
 
     def _query(target_scope: Path):
         h = plugin.mv.universe(target_scope).harness(harness)
-        return h, h.models()
+        return target_scope, h, h.models()
 
     try:
-        h, catalog = _query(scope)
+        used_scope, h, catalog = _query(scope)
     except api.AccessDenied:
         if fallback_scope is not None and fallback_scope != scope:
             try:
-                h, catalog = _query(fallback_scope)
-            except api.ModelsUnavailable as exc:
-                msg = str(exc)
-                is_cfg = "settings.models" in msg or "harness.json" in msg
-                return {**empty, "error": msg if is_cfg else None}
-            except api.Error as exc:
+                used_scope, h, catalog = _query(fallback_scope)
+            except (api.ModelsUnavailable, api.Error) as exc:
                 return {**empty, "error": str(exc)}
         else:
             return empty
-    except api.ModelsUnavailable as exc:
-        msg = str(exc)
-        is_cfg = "settings.models" in msg or "harness.json" in msg
-        return {**empty, "error": msg if is_cfg else None}
-    except api.Error as exc:
+    except (api.ModelsUnavailable, api.Error) as exc:
         return {**empty, "error": str(exc)}
+
+    h_settings = {}
+    try:
+        info = plugin.mv.harness_info(used_scope, harness)
+        if isinstance(getattr(info, "settings", None), dict):
+            h_settings = info.settings
+    except api.Error:
+        h_settings = {}
+    model_names = h_settings.get("model_names") if isinstance(h_settings.get("model_names"), dict) else {}
 
     narrowed = not catalog.free_form
     models_list = []
-    default_model = None
-    default_label = None
+    by_id: dict[str, dict] = {}
+    alias_map: dict[str, str] = {}
+    catalog_default_model = None
+    catalog_default_label = None
     for m in catalog.models:
+        mid = str(m.id)
         efforts = [str(e) for e in (m.efforts or ()) if e]
         effort_unset = True
         if narrowed and efforts:
             try:
-                effort_unset = bool(h.check(m.id, effort=None).ok)
+                effort_unset = bool(h.check(mid, effort=None).ok)
             except api.Error:
                 effort_unset = True
+        display_name = str(model_names.get(mid) or m.name or mid)
         entry = {
-            "id": str(m.id),
-            "name": str(m.name or m.id),
+            "id": mid,
+            "name": display_name,
+            "aliases": [str(a) for a in (getattr(m, "aliases", ()) or ()) if a],
             "efforts": efforts,
             "default": bool(m.default),
             "effort_unset": effort_unset,
         }
         models_list.append(entry)
-        if m.default and default_model is None:
-            default_model = entry["id"]
-            default_label = entry["name"]
+        by_id[mid] = entry
+        for alias in entry["aliases"]:
+            alias_map.setdefault(alias, mid)
+        if m.default and catalog_default_model is None:
+            catalog_default_model = mid
+            catalog_default_label = display_name
+
+    # Resolve any saved alias (e.g. "sonnet") not already in aliases via public harness.check().
+    for candidate in (resolve_model, h_settings.get("model")):
+        raw = str(candidate or "").strip()
+        if not raw or raw in by_id or raw in alias_map:
+            continue
+        try:
+            chk = h.check(raw, effort=None)
+            if chk.ok and chk.model and chk.model in by_id:
+                alias_map[raw] = chk.model
+        except api.Error:
+            pass
+
+    configured_model = str(h_settings.get("model") or "").strip()
+    if configured_model:
+        resolved_cfg = alias_map.get(configured_model, configured_model)
+        if resolved_cfg in by_id:
+            default_model = resolved_cfg
+            default_label = str(model_names.get(configured_model) or by_id[resolved_cfg]["name"])
+        elif not narrowed:
+            default_model = None
+            default_label = str(model_names.get(configured_model) or configured_model)
+        else:
+            default_model = None
+            default_label = None
+    elif not narrowed:
+        default_model = catalog_default_model
+        default_label = catalog_default_label
+    else:
+        default_model = None
+        default_label = None
 
     unset_allowed = (not narrowed) or (default_model is not None)
     return {
         "models": models_list,
+        "aliases": alias_map,
         "free_form": bool(catalog.free_form),
         "unset": unset_allowed,
         "default_model": default_model,
         "default_label": default_label,
         "error": None,
     }
+
+
+def _resolve_model_id(info: dict | None, model_name: str) -> str:
+    clean = (model_name or "").strip()
+    if not clean or not isinstance(info, dict):
+        return clean
+    aliases = info.get("aliases") or {}
+    return str(aliases.get(clean, clean))
 
 
 def _model_select_options(
@@ -160,11 +216,12 @@ def _model_select_options(
         seen_values.add(mid)
 
     clean_current = (current_model or "").strip()
-    if clean_current and clean_current not in seen_values and info.get("free_form", True):
+    resolved_current = _resolve_model_id(info, clean_current)
+    if resolved_current and resolved_current in seen_values:
+        selected = resolved_current
+    elif clean_current and info.get("free_form", True):
         options.append((f"{api.text.clean(clean_current)} (custom)", clean_current))
         seen_values.add(clean_current)
-
-    if clean_current and clean_current in seen_values:
         selected = clean_current
     elif unset_allowed:
         selected = default_token
@@ -177,7 +234,7 @@ def _effective_model(info: dict | None, selected_model: str) -> dict | None:
     """Resolve the model dict whose efforts apply (explicit model, or configured default_model when unset)."""
     if not isinstance(info, dict) or not info.get("models"):
         return None
-    target_id = "" if _is_default_token(selected_model) or not selected_model else selected_model
+    target_id = "" if _is_default_token(selected_model) or not selected_model else _resolve_model_id(info, selected_model)
     if not target_id:
         target_id = str(info.get("default_model") or "")
     if not target_id:
@@ -412,7 +469,10 @@ class StartAuditScreen(_ModelPickerMixin, FieldScreen):
                 harnesses = plugin.available_harnesses(top) or ["agy", "claude", "codex"]
             configured_harness = str(settings.get("default_harness") or "agy")
             default_harness = configured_harness if configured_harness in harnesses else harnesses[0]
-            initial_models = _fetch_model_catalog(model_scope, default_harness, self.root)
+            saved_model = str(settings.get("default_model") or "") if default_harness == configured_harness else ""
+            initial_models = _fetch_model_catalog(
+                model_scope, default_harness, self.root, resolve_model=saved_model
+            )
             return settings, found, denied, harnesses, configured_harness, default_harness, model_scope, audit_path, initial_models
 
         try:
@@ -752,9 +812,14 @@ class SettingsScreen(_ModelPickerMixin, FieldScreen):
             if missing_harness:
                 harnesses = [default_harness, *harnesses]
             initial_models = (
-                _fetch_model_catalog(model_scope, default_harness, self.root)
+                _fetch_model_catalog(
+                    model_scope,
+                    default_harness,
+                    self.root,
+                    resolve_model=str(settings.get("default_model") or ""),
+                )
                 if not missing_harness
-                else {"models": [], "free_form": True, "unset": True, "default_model": None, "default_label": None, "error": None}
+                else {"models": [], "aliases": {}, "free_form": True, "unset": True, "default_model": None, "default_label": None, "error": None}
             )
             notes = []
             if self.root.resolve() != top:
@@ -801,6 +866,10 @@ class SettingsScreen(_ModelPickerMixin, FieldScreen):
         self._has_efforts = has_efforts
         self._last_harness = default_harness
         self._last_model = normalized_model
+        self._initial_harness = default_harness
+        self._initial_model_raw = default_model
+        self._initial_model_resolved = normalized_model if has_model_list else default_model
+        self._initial_effort = default_effort
 
         scroll = self.query_one("#rt-settings-scroll", VerticalScroll)
         rows = [
@@ -808,13 +877,13 @@ class SettingsScreen(_ModelPickerMixin, FieldScreen):
                             "redteam", "rts-subverse"),
             self._input_row("name_prefix", "Name prefix", str(self._settings.get("name_prefix") or "redteam"),
                             "redteam", "rts-prefix"),
-            self._select_row("harness", "Default harness", [(h, h) for h in harnesses], default_harness, "rts-harness"),
-            self._select_row("model", "Default model", model_opts, model_val, "rts-model"),
-            self._input_row("model_custom", "Default model", default_model, "(harness default)", "rts-model-custom"),
-            self._select_row("effort", "Default effort", effort_opts, effort_val, "rts-effort"),
+            self._select_row("harness", "Harness", [(h, h) for h in harnesses], default_harness, "rts-harness"),
+            self._select_row("model", "Model", model_opts, model_val, "rts-model"),
+            self._input_row("model_custom", "Model", default_model, "(harness default)", "rts-model-custom"),
+            self._select_row("effort", "Effort", effort_opts, effort_val, "rts-effort"),
             self._input_row("default_days", "Lookback (days)", str(self._settings.get("default_days", 40)),
                             "40", "rts-days"),
-            self._input_row("default_focus", "Default focus", str(self._settings.get("default_focus") or ""),
+            self._input_row("default_focus", "Focus", str(self._settings.get("default_focus") or ""),
                             "(optional)", "rts-focus"),
             self._input_row("template", "Template", str(self._settings.get("template") or ""),
                             "(inherit parent)", "rts-template"),
@@ -864,12 +933,27 @@ class SettingsScreen(_ModelPickerMixin, FieldScreen):
         except ValueError:
             self.error("Lookback (days) must be a whole number between 1 and 3650.")
             return
+        chosen_harness = self._current_harness() or "agy"
+        chosen_model = self._selected_model_value()
+        unchanged_selection = (
+            chosen_harness == self._initial_harness
+            and chosen_model == self._initial_model_resolved
+        )
+        saved_model = self._initial_model_raw if unchanged_selection else chosen_model
+        if self._has_efforts:
+            saved_effort = self._selected_effort_value()
+        else:
+            info = self._model_cache.get(chosen_harness)
+            effective = _effective_model(info, chosen_model) if self._has_model_list else None
+            # When the effort row is hidden (no model list or custom/unlisted model) and the user
+            # didn't switch harness or model, keep the saved effort instead of wiping it.
+            saved_effort = self._initial_effort if (effective is None and unchanged_selection) else ""
         changes = {
             "subverse": subverse,
             "name_prefix": str(self.widgets["name_prefix"].value or "").strip(),
-            "default_harness": self._current_harness() or "agy",
-            "default_model": self._selected_model_value(),
-            "default_effort": self._selected_effort_value(),
+            "default_harness": chosen_harness,
+            "default_model": saved_model,
+            "default_effort": saved_effort,
             "default_days": days,
             "default_focus": str(self.widgets["default_focus"].value or "").strip(),
             "template": str(self.widgets["template"].value or "").strip(),
