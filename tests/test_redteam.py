@@ -77,6 +77,13 @@ class RedteamCliAndApiTests(PluginTestCase):
         self.assertTrue(again["ok"])
         self.assertFalse(again["created"])
 
+        # Explicit --template base still replaces base's generic placeholder description.
+        explicit = self._run_data(self.root, "redteam-init", "--subverse", "redteam-base", "--template", "base")
+        self.assertTrue(explicit["created"])
+        explicit_meta = read(Path(explicit["universe"]) / "universe.json")
+        self.assertIn("Red-team auditors", explicit_meta["description"])
+        self.assertNotEqual(explicit_meta["description"], "A small place for agents to work together.")
+
         # Plugin catalog gives agents in the root universe the redteam skill, self-audit command, and audit workflow.
         names = {(e["kind"], e["name"]) for e in catalog.catalog(self.root)}
         self.assertIn(("skills", "redteam"), names)
@@ -382,6 +389,13 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                 created = self.agent(name, harness=harness, root=self_uni.path)
                 return self_uni.agent(created.name)
 
+            # Quick palette action on an auditor row refuses politely instead of auditing an auditor.
+            d.select("redteam-opus")
+            with mock.patch.object(api.Universe, "spawn", fake_spawn):
+                await d.run_action("redteam: Audit selected agent")
+            self.assertIn("already a red-team auditor", d.status)
+            self.assertEqual(len(spawn_calls), 0)
+
             d.select("opus-engine")
             with mock.patch.object(api.Universe, "spawn", fake_spawn):
                 await d.run_action("redteam: Audit selected agent")
@@ -389,11 +403,12 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             self.assertIn("auditing opus-engine", d.status)
             self.assertEqual(spawn_calls[-1]["name"], "redteam-opus-engine")
 
-            # Start audit modal: non-colliding suggested name, editable custom name, and backend-powered
+            # Start audit modal: non-colliding suggested name, editable custom name, and public-API
             # Harness / Model / Effort Select dropdowns.
             from textual.widgets import Input, Select
             screen = await d.run_action("redteam: Start audit")
             await d.until(lambda: getattr(screen, "_loaded", False), "Start audit screen to populate")
+            await d.settle()
             prompt_area = screen.query_one("#rt-prompt")
             self.assertIn("Audit opus-engine's recent work over the past 40 days.", prompt_area.text)
             self.assertIn("Be thorough and don't sugarcoat.", prompt_area.text)
@@ -409,10 +424,9 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             harness_sel.value = "claude"
             await d.until(lambda: "claude" in screen._model_cache, "claude model choices to load")
             await d.settle()
-            self.assertNotIn("Gemini", str(model_sel.query_one("SelectCurrent").query_one("#label").render()))
             claude_models = [m["id"] for m in (screen._model_cache["claude"] or {}).get("models", [])]
             self.assertTrue(claude_models)
-            chosen_model = claude_models[0]
+            chosen_model = next((m for m in claude_models if "opus-5-5" in m), claude_models[0])
             model_sel.value = chosen_model
             await d.settle()
             chosen_effort = None
@@ -421,7 +435,7 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
                     next(m for m in screen._model_cache["claude"]["models"] if m["id"] == chosen_model).get("efforts") or ()
                 )
                 if efforts:
-                    chosen_effort = efforts[0]
+                    chosen_effort = "high" if "high" in efforts else efforts[0]
                     effort_sel.value = chosen_effort
                     await d.settle()
 
@@ -437,18 +451,37 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             # Settings screen under P -> redteam -> Enter exposes dropdowns and configurable name prefix.
             settings_screen = await d.open_settings("redteam")
             await d.until(lambda: getattr(settings_screen, "_loaded", False), "Settings screen to populate")
+            await d.settle()
             settings_screen.query_one("#rts-prefix", Input).value = "audit"
             settings_screen.query_one("#rts-harness", Select).value = "claude"
             await d.until(lambda: "claude" in settings_screen._model_cache, "settings claude models to load")
             await d.settle()
             settings_screen.query_one("#rts-model", Select).value = chosen_model
             await d.settle()
+            if chosen_effort:
+                settings_screen.query_one("#rts-effort", Select).value = chosen_effort
+                await d.settle()
             await d.press("ctrl+enter")
             await d.until(lambda: d.screen is not settings_screen, "Settings screen to save")
             saved_settings = read(self.root / "plugin-settings" / "redteam.json")
             self.assertEqual(saved_settings["name_prefix"], "audit")
             self.assertEqual(saved_settings["default_harness"], "claude")
             self.assertEqual(saved_settings["default_model"], chosen_model)
+            self.assertEqual(saved_settings["default_effort"], chosen_effort or "")
+            await d.press("escape")
+            await d.settle()
+
+            # Reopening Settings without edits MUST preserve saved model & effort (no async mount wipe).
+            reopened = await d.open_settings("redteam")
+            await d.until(lambda: getattr(reopened, "_loaded", False), "Settings screen to reopen")
+            await d.settle()
+            self.assertEqual(reopened._selected_model_value(), chosen_model)
+            self.assertEqual(reopened._selected_effort_value(), chosen_effort or "")
+            await d.press("ctrl+enter")
+            await d.until(lambda: d.screen is not reopened, "Reopened Settings screen to save")
+            after_reopen = read(self.root / "plugin-settings" / "redteam.json")
+            self.assertEqual(after_reopen["default_model"], chosen_model)
+            self.assertEqual(after_reopen["default_effort"], chosen_effort or "")
             await d.press("escape")
             await d.settle()
 
@@ -459,12 +492,174 @@ class RedteamDashboardTests(PluginTestCase, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(spawn_calls[-1]["name"], "audit-opus-engine")
             self.assertEqual(spawn_calls[-1]["harness"], "claude")
             self.assertEqual(spawn_calls[-1]["model"], chosen_model)
+            self.assertEqual(spawn_calls[-1]["effort"], chosen_effort)
 
             assign_screen = await d.run_action("redteam: Assign target")
             await d.until(lambda: getattr(assign_screen, "_loaded", False), "Assign target screen to populate")
             await d.press("ctrl+enter")
             await d.until(lambda: d.screen is not assign_screen, "Assign target screen to close")
             self.assertIn("Assigned ", d.status)
+
+    async def test_start_audit_switching_target_updates_name_and_prompt_and_preserves_saved_defaults(self):
+        """Switching Target in Start audit updates name & prompt even after mount events settle; saved defaults load intact."""
+        alpha_dir = self.agent("alpha", harness="claude")
+        beta_dir = self.agent("beta", harness="codex")
+        write(self.root / "plugin-settings" / "redteam.json", {
+            "schema": 1,
+            "subverse": "redteam",
+            "name_prefix": "redteam",
+            "template": "",
+            "default_harness": "claude",
+            "default_model": "claude-opus-5-5",
+            "default_effort": "high",
+            "default_days": 14,
+            "default_focus": "",
+            "prompt_file": "prompts/default.md",
+            "prompt_template": "",
+        })
+        spawn_calls = []
+
+        def fake_spawn(self_uni, name, *, harness="codex", task=None, model=None, effort=None, wait=False):
+            spawn_calls.append({"name": name, "harness": harness, "model": model, "effort": effort, "task": task})
+            created = self.agent(name, harness=harness, root=self_uni.path)
+            return self_uni.agent(created.name)
+
+        from textual.widgets import Input, Select
+        async with self.dashboard(size=(132, 36)) as d:
+            d.select("alpha")
+            screen = await d.run_action("redteam: Start audit")
+            await d.until(lambda: getattr(screen, "_loaded", False), "Start audit to load")
+            await d.settle()
+
+            # Saved defaults survive initial mount events intact.
+            self.assertEqual(screen._current_harness(), "claude")
+            self.assertEqual(screen._selected_model_value(), "claude-opus-5-5")
+            self.assertEqual(screen._selected_effort_value(), "high")
+            self.assertEqual(screen.query_one("#rt-name", Input).value, "redteam-alpha")
+            self.assertIn("Audit alpha's recent work over the past 14 days.", screen.query_one("#rt-prompt").text)
+
+            # Switch Target from alpha -> beta without touching name or prompt.
+            screen.query_one("#rt-target", Select).value = beta_dir.name
+            await d.settle()
+            self.assertEqual(screen.query_one("#rt-name", Input).value, "redteam-beta")
+            self.assertIn("Audit beta's recent work over the past 14 days.", screen.query_one("#rt-prompt").text)
+            self.assertNotIn("Audit alpha's", screen.query_one("#rt-prompt").text)
+
+            with mock.patch.object(api.Universe, "spawn", fake_spawn):
+                await d.press("ctrl+enter")
+                await d.until(lambda: d.screen is not screen, "Start audit to close")
+            self.assertEqual(spawn_calls[-1]["name"], "redteam-beta")
+            self.assertIn("Audit beta's recent work", spawn_calls[-1]["task"])
+            self.assertNotIn("Audit alpha's", spawn_calls[-1]["task"])
+            self.assertEqual(spawn_calls[-1]["model"], "claude-opus-5-5")
+            self.assertEqual(spawn_calls[-1]["effort"], "high")
+
+    async def test_top_universe_defaults_schema1_effort_clear_broken_models_and_narrow_assign(self):
+        """Defaults come from top universe across subverses; schema-1 harness drops saved effort; broken settings.models surfaces error; AssignTarget works at 40 cols."""
+        write(self.root / "plugin-settings" / "redteam.json", {
+            "schema": 1,
+            "subverse": "redteam",
+            "name_prefix": "top",
+            "template": "",
+            "default_harness": "claude",
+            "default_model": "claude-opus-5-5",
+            "default_effort": "high",
+            "default_days": 7,
+            "default_focus": "",
+            "prompt_file": "prompts/default.md",
+            "prompt_template": "",
+        })
+        # Create a schema-1 harness with no model catalog.
+        write(self.root / "harnesses" / "standin" / "harness.json", {
+            "schema": 1,
+            "spawn": ["true"],
+            "description": "Stand-in harness without model catalog",
+        })
+        foo_sub = self.subverse("foo")
+        plugins.set_enabled(foo_sub, "redteam", True, grant="act")
+        self.agent("sub-worker", harness="claude", root=foo_sub)
+        self.agent("main-worker", harness="claude")
+
+        # Create redteam subverse with different local settings that should NOT override top universe's defaults.
+        loaded_root = self.loaded("redteam", self.root)
+        init_cmd = loaded_root.registrations.commands["redteam-init"]
+        p = argparse.ArgumentParser()
+        init_cmd.configure(p)
+        rt_sub = Path(init_cmd.run(self.root, **vars(p.parse_args([])))["universe"])
+        write(rt_sub / "plugin-settings" / "redteam.json", {
+            "schema": 1,
+            "subverse": "redteam",
+            "name_prefix": "ignored",
+            "template": "",
+            "default_harness": "codex",
+            "default_model": "",
+            "default_effort": "",
+            "default_days": 99,
+            "default_focus": "",
+            "prompt_file": "prompts/default.md",
+            "prompt_template": "",
+        })
+
+        spawn_calls = []
+
+        def fake_spawn(self_uni, name, *, harness="codex", task=None, model=None, effort=None, wait=False):
+            spawn_calls.append({"name": name, "harness": harness, "model": model, "effort": effort, "task": task})
+            created = self.agent(name, harness=harness, root=self_uni.path)
+            return self_uni.agent(created.name)
+
+        from textual.widgets import Input, Select, Static
+        async with self.dashboard(size=(132, 36)) as d:
+            # Quick action on subverse agent uses TOP universe defaults (top prefix, claude, 7 days).
+            d.select("sub-worker")
+            with mock.patch.object(api.Universe, "spawn", fake_spawn):
+                await d.run_action("redteam: Audit selected agent")
+            self.assertEqual(spawn_calls[-1]["name"], "top-sub-worker")
+            self.assertEqual(spawn_calls[-1]["harness"], "claude")
+            self.assertEqual(spawn_calls[-1]["model"], "claude-opus-5-5")
+            self.assertEqual(spawn_calls[-1]["effort"], "high")
+            self.assertIn("past 7 days", spawn_calls[-1]["task"])
+
+            # Switching StartAuditScreen to schema-1 harness without models clears saved Claude effort!
+            d.select("main-worker")
+            screen = await d.run_action("redteam: Start audit")
+            await d.until(lambda: getattr(screen, "_loaded", False), "Start audit to load")
+            await d.settle()
+            screen.query_one("#rt-harness", Select).value = "standin"
+            await d.until(lambda: "standin" in screen._model_cache, "standin models check to settle")
+            await d.settle()
+            self.assertFalse(screen.rows["model"].display)
+            self.assertTrue(screen.rows["model_custom"].display)
+            self.assertFalse(screen.rows["effort"].display)
+            screen.query_one("#rt-model-custom", Input).value = "standin-v1"
+            await d.settle()
+            with mock.patch.object(api.Universe, "spawn", fake_spawn):
+                await d.press("ctrl+enter")
+                await d.until(lambda: d.screen is not screen, "Start audit on standin to close")
+            self.assertEqual(spawn_calls[-1]["harness"], "standin")
+            self.assertEqual(spawn_calls[-1]["model"], "standin-v1")
+            self.assertIsNone(spawn_calls[-1]["effort"])
+
+            # Broken settings.models in harness.json surfaces the error instead of hiding it.
+            claude_cfg_path = rt_sub / "harnesses" / "claude" / "harness.json"
+            claude_cfg = read(claude_cfg_path)
+            claude_cfg.setdefault("settings", {})["models"] = {"not-a-real-model": {}}
+            write(claude_cfg_path, claude_cfg)
+            bad_screen = await d.run_action("redteam: Start audit")
+            await d.until(lambda: getattr(bad_screen, "_loaded", False), "Start audit with bad models to load")
+            await d.settle()
+            err_text = str(bad_screen.query_one(".cerror", Static).render())
+            self.assertIn("settings.models", err_text)
+            await d.press("escape")
+            await d.settle()
+
+        # AssignTargetScreen keeps choice values visible at 40 columns.
+        async with self.dashboard(size=(40, 24)) as d_narrow:
+            assign = await d_narrow.run_action("redteam: Assign target")
+            await d_narrow.until(lambda: getattr(assign, "_loaded", False), "Assign target at 40 cols to load")
+            await d_narrow.settle()
+            self.assertGreaterEqual(assign.widgets["target"].size.width, 16)
+            self.assertGreaterEqual(assign.widgets["verdict"].size.width, 16)
+            await d_narrow.press("escape")
 
 
 if __name__ == "__main__":

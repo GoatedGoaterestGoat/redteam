@@ -15,6 +15,15 @@ mv = None  # bound during register(mv)
 # Settings & universe helpers -------------------------------------------------
 
 SUBVERSE_DESCRIPTION = "Red-team auditors reviewing other agents' work, traces, code, and decisions."
+_GENERIC_PLACEHOLDER_DESCRIPTION = "A small place for agents to work together."
+
+
+def settings_scope(root: Path | str, subverse: str | None = None) -> Path:
+    """Single source of truth for audit defaults: the top universe (unless targeting the current universe via '.')."""
+    root_path = Path(root).resolve()
+    if subverse in (".", "here"):
+        return root_path
+    return store.top_universe_path(root_path)
 
 
 def read_settings(root: Path | str) -> dict:
@@ -41,6 +50,11 @@ def read_settings(root: Path | str) -> dict:
     except api.Error:
         pass
     return base
+
+
+def read_audit_settings(root: Path | str, subverse: str | None = None) -> dict:
+    """Read audit defaults from the canonical settings scope (top universe, unless subverse is '.')."""
+    return read_settings(settings_scope(root, subverse))
 
 
 def _iter_tree_agents(root: Path | str):
@@ -231,9 +245,11 @@ def _apply_overlay(child_path: Path, *, overwrite: bool = True) -> None:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             meta = None
-        if isinstance(meta, dict) and (overwrite or not str(meta.get("description") or "").strip()):
-            meta["description"] = SUBVERSE_DESCRIPTION
-            api.files.write_json(meta_file, meta)
+        if isinstance(meta, dict):
+            current_desc = str(meta.get("description") or "").strip()
+            if overwrite or not current_desc or current_desc == _GENERIC_PLACEHOLDER_DESCRIPTION:
+                meta["description"] = SUBVERSE_DESCRIPTION
+                api.files.write_json(meta_file, meta)
 
 
 def resolve_audit_universe(root: Path | str, subverse_name: str | None, template_name: str | None = None, *, workspace: str | None = None):
@@ -321,7 +337,7 @@ def start_audit(
     wait: bool = False,
 ) -> dict:
     """Create (if needed) the red-team subverse, spawn an auditor, and record its assignment."""
-    settings = read_settings(root)
+    settings = read_audit_settings(root, subverse)
     requester = None
     try:
         requester = mv.current_agent()
@@ -357,8 +373,14 @@ def start_audit(
     effective_days = int(days if days is not None else settings.get("default_days", 40))
     effective_focus = (focus if focus is not None else str(settings.get("default_focus") or "")).strip()
     effective_harness = pick_harness(audit_uni.path, harness, settings)
-    effective_model = (model if model is not None else str(settings.get("default_model") or "")).strip() or None
-    effective_effort = (effort if effort is not None else str(settings.get("default_effort") or "")).strip() or None
+    configured_harness = str(settings.get("default_harness") or "").strip()
+    same_harness = (harness is None) or (effective_harness == configured_harness)
+    effective_model = (
+        model if model is not None else (str(settings.get("default_model") or "") if same_harness else "")
+    ).strip() or None
+    effective_effort = (
+        effort if effort is not None else (str(settings.get("default_effort") or "") if same_harness else "")
+    ).strip() or None
     name_prefix = str(settings.get("name_prefix") or "redteam")
 
     auditor_name = next_auditor_name(audit_uni, target.name, requested=name, prefix=name_prefix)
@@ -708,9 +730,13 @@ def action_audit_selected(context) -> str:
     row = getattr(context, "row", None)
     if not isinstance(row, dict) or not row.get("id") or not row.get("universe"):
         return "Select an agent row first (or open redteam: Start audit to pick one)."
+    agent_dir = _agent_dir_from_row(row)
+    if agent_dir is not None and store.read_assignment(agent_dir) is not None:
+        name = api.text.clean(row.get("name") or "That agent")
+        return f"{name} is already a red-team auditor; select a target agent or use redteam: Start audit."
     try:
         res = start_audit(
-            context.scope,
+            store.top_universe_path(context.scope),
             target_ref=str(row["id"]),
             target_universe=str(row["universe"]),
         )
@@ -831,7 +857,7 @@ def configure_start_cli(parser):
 
 
 def run_init_cli(root, **options):
-    settings = read_settings(root)
+    settings = read_audit_settings(root, options.get("subverse"))
     wanted = options.get("subverse") or settings.get("subverse", "redteam")
     top_path = store.top_universe_path(root)
     existed = (top_path / "subverses" / wanted / "universe.json").is_file()
